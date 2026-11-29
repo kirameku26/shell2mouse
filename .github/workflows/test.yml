@@ -1,0 +1,44 @@
+name: Test
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  zsh-mouse:
+    name: Zsh and PTY (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Prepare Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zsh locales
+          sudo locale-gen en_US.UTF-8
+      - name: Check Zsh syntax
+        shell: bash
+        run: |
+          for file in zsh-mouse.plugin.zsh src/*.zsh tests/*.zsh; do
+            zsh -n "$file"
+          done
+      - name: Run unit and PTY tests
+        env:
+          LC_ALL: en_US.UTF-8
+        run: |
+          zsh --version
+          zsh -f tests/unit.zsh
+          python3 -m unittest discover -s tests -v

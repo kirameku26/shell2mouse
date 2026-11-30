@@ -9,14 +9,17 @@ settings still need verification for the applications below.
 
 ## Terminal emulators
 
-A terminal needs SGR mouse tracking (1000 and 1006), DEC private
-mode replies (DECRPM), and standard cursor position reports (CPR).
+A terminal needs SGR mouse tracking (1000 and 1006), DEC private mode
+replies (DECRPM), and standard cursor position reports (CPR) to use
+report mode. Pixel precision additionally requires 1016 and a cell-size
+reply to `CSI 16 t`. Native mode leaves click precision, pointer shape,
+and modifier-free terminal selection to the emulator.
 Source evidence below describes protocol availability. Installed
 versions, settings, and multiplexers can affect what reaches ZLE.
 
 | Terminal | Protocol evidence and configuration | GUI verification |
 | --- | --- | --- |
-| Ghostty | The mode table includes normal, drag, and SGR modes. Check `mouse-reporting` and `mouse-shift-capture`. If testing the plugin, disable Ghostty's separate `cursor-click-to-move` feature to avoid confusing the two. [Mode definitions](https://github.com/ghostty-org/ghostty/blob/main/src/terminal/modes.zig) · [Configuration](https://ghostty.org/docs/config/reference#mouse-reporting) | Pending |
+| Ghostty | Auto uses native behavior in a direct local 1.3+ session. Keep shell integration and `cursor-click-to-move` on for native click-to-move and ordinary selection. With `ZSH_MOUSE_MODE=report`, check `mouse-reporting` and `mouse-shift-capture`. [Shell integration](https://ghostty.org/docs/features/shell-integration) · [Configuration](https://ghostty.org/docs/config/reference#cursor-click-to-move) | Pending |
 | iTerm2 | The emulator documents SGR tracking and its source includes mouse mode queries. Enable mouse reporting in the profile. Option can bypass reporting for text selection. [Protocol](https://iterm2.com/feature-reporting/) · [Mode replies](https://gitlab.com/gnachman/iterm2/-/blob/82e4781d462d0d2cc50fced133f31d60dc5076ef/sources/VT100Terminal.m#L5002) · [Selection](https://iterm2.com/documentation-one-page.html) | Pending |
 | WezTerm | The source implements SGR tracking and mouse mode queries. Shift bypasses reporting by default. [Mode handling](https://github.com/wezterm/wezterm/blob/main/term/src/terminalstate/mod.rs) · [Mouse configuration](https://wezterm.org/config/mouse.html) | Pending |
 | Kitty | The implementation reports normal, button-event, and SGR modes. The default Shift-left binding selects terminal text while reporting is active. [Mode handling](https://github.com/kovidgoyal/kitty/blob/master/kitty/screen.c) · [Mouse mappings](https://sw.kovidgoyal.net/kitty/conf/#opt-kitty.mouse_map) | Pending |
@@ -63,7 +66,7 @@ bindkey '^R' mouse-safe-fzf-history
 
 1. Open the terminal in a fresh session and run `zsh -df`. Record the OS,
    terminal version, `zsh --version`, and whether tmux is involved.
-2. Enable `ZSH_MOUSE_DRAG_SELECT=true` and
+2. Set `ZSH_MOUSE_MODE=report` and enable `ZSH_MOUSE_DRAG_SELECT=true` and
    `ZSH_MOUSE_DOUBLE_CLICK=true`, set a UTF-8 locale, then source
    `zsh-mouse.plugin.zsh`. Run `zsh-mouse status`. If it reports a
    missing query response, record the failure and use keyboard editing.
@@ -79,7 +82,9 @@ bindkey '^R' mouse-safe-fzf-history
    text, and off-buffer cells leave the cursor in place. Narrow the
    window to force wraps and repeat after resizing.
 5. Try drag selection, a double-click on a word, and a triple-click
-   on a wrapped line. Verify Shift-click when the terminal forwards it,
+   on a wrapped line. Where pixel reports are available, click each half
+   of one ASCII character and confirm that the caret uses the nearest
+   edge. Verify Shift-click when the terminal forwards it,
    then use its bypass modifier to select terminal text. Test the same
    click with any built-in click-to-move feature disabled.
 6. Run `zsh-mouse disable`, select terminal text normally, and run
@@ -90,3 +95,8 @@ bindkey '^R' mouse-safe-fzf-history
    Test a theme's prompt update while the edit buffer is displayed.
    Record unsupported gestures or intercepted events with the
    terminal version and modifier settings.
+8. In a new Ghostty session with shell integration enabled, use the
+   default `auto` mode. Check ordinary left-drag in the command line
+   and scrollback, the I-beam pointer over text, and left-click
+   repositioning after releasing without dragging. Verify that the
+   selection and copy shortcuts remain available.

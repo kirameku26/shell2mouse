@@ -4,6 +4,7 @@ _zsh_mouse_layout() {
     local text=$1 character following key
     integer columns=$2 row=0 column=$3 i=1 length=${#1} offset cell code
     integer character_width character_splittable cells j next_tab
+    integer pixel_width=${cell_width:-1} pixel_offset=${mouse_pixel_offset:-0}
     while (( i <= length )); do
         character=$text[i]
         offset=$(( i - 1 ))
@@ -56,6 +57,9 @@ _zsh_mouse_layout() {
             for (( cell=0; cell<cells; ++cell )); do
                 key="$row,$column"
                 layout_cells[$key]=$offset
+                if (( 2 * (cell * pixel_width + pixel_offset) >= cells * pixel_width )); then
+                    layout_after[$key]=$(( j - 1 ))
+                fi
                 if (( ++column > columns )); then
                     (( ++row ))
                     column=1
@@ -78,7 +82,7 @@ _zsh_mouse_layout() {
 
 _zsh_mouse_suffix_fits() {
     integer end_row=$1 end_col=$2
-    local -A layout_cells
+    local -A layout_cells layout_after
     local -a layout_rows layout_columns
     _zsh_mouse_layout "$suffix" "$columns" "$end_col" &&
         (( origin_row + end_row + layout_rows[${#suffix}+1] <= height &&
@@ -88,13 +92,19 @@ _zsh_mouse_suffix_fits() {
 _zsh_mouse_hit_test() {
     integer old_cursor=$CURSOR columns=$COLUMNS height=$LINES
     integer row=0 column=0 origin_row origin_col end_index sample sample_row sample_col
-    integer combine=0
-    local text=$BUFFER suffix=$POSTDISPLAY key
-    local -A layout_cells
+    integer combine=0 cell_width=1 cell_height=1 mouse_pixel_offset=0 pixel_base=1
+    local text=$BUFFER suffix=$POSTDISPLAY key geometry=''
+    local -A layout_cells layout_after
     local -a layout_rows layout_columns
     [[ -o combiningchars ]] && combine=1
     (( columns >= 4 && columns <= 10000 && height >= 3 && height <= 10000 &&
-       mouse_x <= columns && mouse_y <= height && ${#text} <= 4096 )) || return 1
+       ${#text} <= 4096 )) || return 1
+    if (( _zsh_mouse_encoding == 1016 )); then
+        geometry=pixels
+        cell_width=0 cell_height=0
+    else
+        (( mouse_x <= columns && mouse_y <= height )) || return 1
+    fi
     [[ $KEYMAP != menuselect && $KEYMAP != isearch ]] || return 1
 
     {
@@ -102,14 +112,26 @@ _zsh_mouse_hit_test() {
         # viewport. When already at the origin, use an end-of-buffer sample.
         # ZLE can defer its normal redisplay while more events are queued.
         builtin zle -R || return 1
+        _zsh_mouse_query_cursor "$geometry" || return 1
+        if [[ $geometry == pixels ]]; then
+            # Xterm and WezTerm count from one. Ghostty, Kitty, and
+            # the xterm.js browser mouse path count pixels from zero.
+            if [[ ${TERM_PROGRAM:l} == (ghostty|kitty|vscode) || $TERM == xterm-kitty ]]; then
+                pixel_base=0
+            fi
+            (( cell_width && cell_height && mouse_x >= pixel_base && mouse_y >= pixel_base )) || return 1
+            mouse_pixel_offset=$(( (mouse_x - pixel_base) % cell_width ))
+            mouse_x=$(( (mouse_x - pixel_base) / cell_width + 1 ))
+            mouse_y=$(( (mouse_y - pixel_base) / cell_height + 1 ))
+            (( mouse_x <= columns && mouse_y <= height )) || return 1
+        fi
         sample=$old_cursor
         if (( sample )); then
-            _zsh_mouse_query_cursor || return 1
             sample_row=$row sample_col=$column
             CURSOR=0
             builtin zle -R || return 1
+            _zsh_mouse_query_cursor || return 1
         fi
-        _zsh_mouse_query_cursor || return 1
         origin_row=$row origin_col=$column
         _zsh_mouse_layout "$text" "$columns" "$origin_col" || return 1
         end_index=$(( ${#text} + 1 ))
@@ -139,7 +161,9 @@ _zsh_mouse_hit_test() {
         (( COLUMNS == columns && LINES == height )) || return 1
         key="$(( mouse_y - origin_row )),$mouse_x"
         [[ -n ${layout_cells[$key]-} ]] || return 1
-        target=${layout_cells[$key]}
+        clicked_offset=${layout_cells[$key]}
+        target=$clicked_offset
+        if [[ $KEYMAP != vicmd ]]; then target=${layout_after[$key]-$clicked_offset}; fi
     } always {
         if [[ $BUFFER == "$text" ]]; then CURSOR=$old_cursor; fi
     }

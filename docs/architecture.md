@@ -8,6 +8,12 @@ in `src/unicode.zsh`. `src/config.zsh` defines the settings and commands.
 
 ## Terminal ownership
 
+In native mode, the terminal owns click-to-move, pointer shape, and
+selection. Auto mode chooses this in a direct local Ghostty session
+with version 1.3 or newer. Native mode installs no mouse-report bindings
+and sends no mouse-mode queries. Other sessions can opt in to native
+mode to keep their terminal's own selection and pointer behavior.
+
 At ZLE line initialization, the plugin requests the current states of
 tracking modes 9, 1000, 1001, 1002, and 1003 and encoding modes 1005, 1006,
 1015, and 1016. A reported active mode leaves the terminal as it is.
@@ -16,11 +22,14 @@ Optional modes can report unrecognized (0) or permanently reset (4).
 The entire set must answer within the deadline so the plugin can
 distinguish an idle terminal from an unanswered query.
 
-The plugin enables SGR cell coordinates (DECSET 1006) and normal
-button tracking (DECSET 1000). Drag selection uses button-event tracking
-(1002) when available. All-motion tracking (1003) is checked for ownership.
-X10, UTF-8, urxvt, and pixel-coordinate mouse reports are outside the
-implemented input formats.
+In report mode, the plugin enables SGR pixel coordinates (DECSET 1016)
+when the terminal reports the mode and usable cell dimensions. Otherwise
+it uses SGR cell coordinates (1006). The geometry request is `CSI 16 t`,
+and geometry is refreshed with the first cursor query of a pixel click.
+Multiplexed sessions use cell coordinates. Tracking uses normal button
+tracking (1000) or button-event tracking (1002) when drag selection is
+enabled and available. All-motion tracking (1003) is checked for
+ownership. X10, UTF-8, and urxvt mouse formats are outside the model.
 
 The plugin adds its two reset sequences to the second ZLE bracketed-paste
 string for the duration of the edit. ZLE emits that string on exit,
@@ -68,8 +77,12 @@ wide-character wrap padding. Zsh's multibyte display-width expansion
 provides locale-aware cell widths. With `combiningchars` set, combining
 marks following a printable base occupy the same cells.
 
-Editable cells map to the offset before the character. The final caret
-is clickable. Prompt cells, gaps, and the right prompt fall outside
+Editable cells map to the character and its nearest insertion boundary.
+Pixel reports resolve the midpoint of each rendered character or tab.
+With cell coordinates, a one-cell character uses its leading edge, and
+the trailing cell of a double-width character maps after it. ZLE word
+and line gestures use the clicked character rather than the boundary.
+The final caret is clickable. Prompt cells, gaps, and the right prompt fall outside
 that mapping. A visible `POSTDISPLAY` is checked for viewport fit and
 excluded from the editable map. On a secondary prompt, the mapping
 covers `BUFFER`; previously accepted lines in `PREBUFFER` cannot be
@@ -88,3 +101,4 @@ movement when a layout cannot be mapped.
 - [Zsh 5.9 redisplay implementation](https://github.com/zsh-users/zsh/blob/zsh-5.9/Src/Zle/zle_refresh.c)
 - [Zsh 5.9 editor lifecycle](https://github.com/zsh-users/zsh/blob/zsh-5.9/Src/Zle/zle_main.c)
 - [XTerm mouse tracking, mode queries, and cursor reports](https://invisible-island.net/xterm/ctlseqs/ctlseqs.html)
+- [Ghostty prompt clicks and shell integration](https://ghostty.org/docs/install/release-notes/1-3-0#click-to-move-cursor-in-shell-prompts)

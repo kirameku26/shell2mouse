@@ -1,9 +1,11 @@
 : ${ZSH_MOUSE_ENABLED=true}
-: ${ZSH_MOUSE_DRAG_SELECT=false}
+: ${ZSH_MOUSE_MODE=auto}
+: ${ZSH_MOUSE_DRAG_SELECT=true}
 : ${ZSH_MOUSE_DOUBLE_CLICK=false}
 : ${ZSH_MOUSE_DEBUG=false}
 
 typeset -gi _zsh_mouse_mode=0 _zsh_mouse_blocked=0 _zsh_mouse_late_cursor=0
+typeset -gi _zsh_mouse_encoding=0 _zsh_mouse_pixel_capability=0
 typeset -gi _zsh_mouse_pressed=0 _zsh_mouse_anchor=0 _zsh_mouse_clicks=0
 typeset -gi _zsh_mouse_last_col=0 _zsh_mouse_last_row=0
 typeset -gF _zsh_mouse_last_time=0
@@ -22,6 +24,13 @@ _zsh_mouse_set_status() {
     return 0
 }
 
+_zsh_mouse_native_mode() {
+    [[ $ZSH_MOUSE_MODE == native ]] ||
+        [[ $ZSH_MOUSE_MODE == auto && ${TERM_PROGRAM:l} == ghostty &&
+           ${TERM_PROGRAM_VERSION:-1.3.0} == (1.<3->.*|<2->.*) &&
+           -z $TMUX && -z $STY && -z $SSH_CONNECTION ]]
+}
+
 zsh-mouse() {
     emulate -L zsh
     if (( $# > 1 )); then
@@ -37,7 +46,8 @@ zsh-mouse() {
         enable)
             ZSH_MOUSE_ENABLED=true
             _zsh_mouse_blocked=0
-            if ! _zsh_mouse_bind; then
+            _zsh_mouse_pixel_capability=0
+            if ! _zsh_mouse_native_mode && ! _zsh_mouse_bind; then
                 _zsh_mouse_blocked=1
                 _zsh_mouse_set_status 'a mouse key binding is already in use'
                 return 1
@@ -55,7 +65,11 @@ zsh-mouse() {
             ;;
         status)
             print -r -- "zsh-mouse: enabled=$ZSH_MOUSE_ENABLED, drag=$ZSH_MOUSE_DRAG_SELECT, double-click=$ZSH_MOUSE_DOUBLE_CLICK"
-            print -r -- "Terminal: $_zsh_mouse_status"
+            if _zsh_mouse_native_mode; then
+                print -r -- 'Terminal: terminal-managed clicks and selection'
+            else
+                print -r -- "Terminal: $_zsh_mouse_status"
+            fi
             if [[ $ZSH_MOUSE_DEBUG == true && -n ${_zsh_mouse_debug_status:-} ]]; then
                 print -r -- "Last diagnostic: $_zsh_mouse_debug_status"
             fi

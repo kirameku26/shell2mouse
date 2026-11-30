@@ -38,6 +38,10 @@ class Terminal:
         self.utf8 = codecs.getincrementaldecoder("utf-8")("replace")
         self.before_cursor_report = b""
         self.reports = True
+        self.cell_size = None
+        self.deferred_size = b""
+        self.defer_size = False
+        self.cursor_queries_since_size = 0
 
     def size(self, columns, rows):
         self.columns, self.rows = columns, rows
@@ -58,12 +62,33 @@ class Terminal:
                     self.modes.discard(mode)
         elif private and command == "p" and parameters.endswith("$"):
             if self.respond:
-                status = 1 if n in self.modes else 2
-                return f"\x1b[?{n};{status}$y".encode()
+                if n == 1016 and not self.cell_size:
+                    status = 0
+                else:
+                    status = 1 if n in self.modes else 2
+                reply = f"\x1b[?{n};{status}$y".encode()
+                if n == 1016 and n not in self.modes:
+                    reply += self.deferred_size
+                    self.deferred_size = b""
+                return reply
         elif command == "n" and n == 6:
             if self.reports:
                 key, self.before_cursor_report = self.before_cursor_report, b""
-                return key + f"\x1b[{self.y};{self.x}R".encode()
+                reply = key + f"\x1b[{self.y};{self.x}R".encode()
+                if self.deferred_size:
+                    self.cursor_queries_since_size += 1
+                    if self.cursor_queries_since_size == 2:
+                        reply += self.deferred_size
+                        self.deferred_size = b""
+                return reply
+        elif command == "t" and n == 16 and self.cell_size:
+            height, width = self.cell_size
+            reply = f"\x1b[6;{height};{width}t".encode()
+            if self.defer_size:
+                self.deferred_size = reply
+                self.cursor_queries_since_size = 0
+                return b""
+            return reply
         elif command in "ABCDGHfEFd":
             self.wrap = False
             if command in "AEF":
@@ -156,6 +181,7 @@ class Shell:
         rc.write_text(
             """
 bindkey -e
+ZSH_MOUSE_DRAG_SELECT=false
 PROMPT='p> '
 RPROMPT=
 existing_init() { (( ++init_calls )); }
@@ -192,6 +218,8 @@ bindkey '^X^O' exit_while_editing
                                    ZDOTDIR=self.directory.name, PLUGIN=str(ROOT / "zsh-mouse.plugin.zsh"))
                 environment.pop("COLUMNS", None)
                 environment.pop("LINES", None)
+                for variable in ("TERM_PROGRAM", "TERM_PROGRAM_VERSION", "TMUX", "STY", "SSH_CONNECTION"):
+                    environment.pop(variable, None)
                 os.execvpe(ZSH, [ZSH, "-di"], environment)
             finally:
                 os._exit(127)
@@ -313,9 +341,11 @@ class MousePTYTests(unittest.TestCase):
         with Shell() as shell:
             shell.ready()
             shell.input("print -r -- EXECUTED\r")
+            shell.ready()
             self.assertIn("\x1b[?1000l\x1b[?1006l", shell.terminal.text.split("\r\nEXECUTED")[0])
             shell.input("discard\x03")
-            self.assertGreaterEqual(shell.terminal.events.count(("l", 1006)), 2)
+            shell.wait(lambda: shell.terminal.events.count(("l", 1006)) >= 2)
+            shell.ready()
             shell.input("exit\r")
             shell.wait(lambda: shell.eof)
             self.assertFalse(shell.terminal.modes & {1000, 1006})
@@ -344,13 +374,15 @@ class MousePTYTests(unittest.TestCase):
         with Shell(columns=10) as shell:
             shell.ready()
             shell.paste("a\tb")
-            shell.mouse(7, 1)
+            shell.mouse(6, 1)
             self.assertEqual(shell.snapshot()[0], 1)
+            shell.mouse(7, shell.terminal.y)
+            self.assertEqual(shell.snapshot()[0], 2)
         with Shell(columns=10) as shell:
             shell.ready()
             shell.input("abcdef日z")
             shell.mouse(2, 2)
-            self.assertEqual(shell.snapshot()[0], 6)
+            self.assertEqual(shell.snapshot()[0], 7)
 
     def test_click_with_cursor_at_origin_and_suggestion(self):
         option = '''
@@ -460,3 +492,60 @@ add-zle-hook-widget line-pre-redraw suggest
             shell.wait(lambda: 1006 not in shell.terminal.modes)
             shell.input("\x1b[?1006;1$y\x1b[1;10R\x1b[1;10R!")
             self.assertEqual(shell.snapshot()[::3], (7, "abcdef!"))
+
+    def test_pixel_clicks_use_glyph_midpoint_after_size_change(self):
+        with Shell(options="ZSH_MOUSE_MODE=report; setopt combiningchars") as shell:
+            shell.terminal.cell_size = (20, 10)
+            shell.terminal.defer_size = True
+            shell.ready()
+            self.assertIn(1016, shell.terminal.modes)
+            self.assertNotIn(1006, shell.terminal.modes)
+            shell.input("ae\u0301日z")
+
+            def click(column, pixel_in_cell):
+                x = (column - 1) * shell.terminal.cell_size[1] + pixel_in_cell
+                y = (shell.terminal.y - 1) * shell.terminal.cell_size[0] + 1
+                shell.mouse(x, y)
+                return shell.snapshot()[0]
+
+            self.assertEqual(click(4, 5), 0)
+            self.assertEqual(click(4, 6), 1)
+            self.assertEqual(click(5, 6), 3)
+            self.assertEqual(click(6, 10), 3)
+            self.assertEqual(click(7, 1), 4)
+            shell.terminal.cell_size = (20, 16)
+            self.assertEqual(click(4, 9), 1)
+            shell.send(b"\x18\x0f")
+            shell.wait(lambda: shell.eof)
+            self.assertFalse(shell.terminal.modes & {1000, 1016})
+
+    def test_native_mode_leaves_mouse_and_selection_to_terminal(self):
+        for options in ("ZSH_MOUSE_MODE=native", "TERM_PROGRAM=ghostty; TERM_PROGRAM_VERSION=1.4.0; unset TMUX STY"):
+            with self.subTest(options=options), Shell(options=options) as shell:
+                shell.wait(lambda: ("h", 2004) in shell.terminal.events)
+                shell.input("zsh-mouse status\r")
+                self.assertIn("terminal-managed clicks and selection", shell.terminal.text)
+                self.assertNotIn("\x1b[?1006$p", shell.terminal.text)
+                self.assertFalse(shell.terminal.modes & {1000, 1002, 1006, 1016})
+
+    def test_zero_based_ghostty_pixel_reports(self):
+        with Shell(options="ZSH_MOUSE_MODE=report; TERM_PROGRAM=ghostty") as shell:
+            shell.terminal.cell_size = (20, 10)
+            shell.ready()
+            shell.input("ab")
+            shell.mouse(34, 0)
+            self.assertEqual(shell.snapshot()[0], 0)
+            y = (shell.terminal.y - 1) * 20
+            shell.mouse(35, y)
+            self.assertEqual(shell.snapshot()[0], 1)
+            shell.input("\x1b[<0;-1;0M")
+            self.assertEqual(shell.snapshot()[3], "ab")
+
+    def test_drag_selection_is_available_by_default_in_report_mode(self):
+        with Shell(options="ZSH_MOUSE_MODE=report; unset ZSH_MOUSE_DRAG_SELECT") as shell:
+            shell.ready(1002)
+            shell.input("abcdef")
+            shell.mouse(4, 1)
+            shell.mouse(7, 1, button=32)
+            shell.mouse(7, 1, release=True)
+            self.assertEqual(shell.snapshot(), (3, 0, 1, "abcdef"))

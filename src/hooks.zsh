@@ -36,6 +36,10 @@ _zsh_mouse_line_init() {
         _zsh_mouse_set_status disabled
         return 0
     fi
+    if _zsh_mouse_native_mode; then
+        _zsh_mouse_set_status 'terminal-managed clicks and selection'
+        return 0
+    fi
     (( _zsh_mouse_blocked )) && return 0
     [[ $CONTEXT == start || $CONTEXT == cont ]] || return 0
     if [[ -z $TERM || $TERM == (dumb|emacs|cons25*|linux) ||
@@ -45,7 +49,7 @@ _zsh_mouse_line_init() {
     fi
     local replay='' mode
     local -A mode_states
-    integer tracking=1000
+    integer tracking=1000 encoding=1006 cell_width=0 cell_height=0
     {
         if ! _zsh_mouse_read_modes; then
             _zsh_mouse_blocked=1
@@ -67,13 +71,20 @@ _zsh_mouse_line_init() {
         return 0
     fi
     if [[ $ZSH_MOUSE_DRAG_SELECT == true && $mode_states[1002] == 2 ]]; then tracking=1002; fi
-    _zsh_mouse_reset=$'\e[?'${tracking}$'l\e[?1006l'
+    if [[ $mode_states[1016] == 2 && -z $TMUX && -z $STY ]]; then
+        if (( _zsh_mouse_pixel_capability == 0 )); then
+            _zsh_mouse_pixel_capability=-1
+            if (( cell_width && cell_height )); then _zsh_mouse_pixel_capability=1; fi
+        fi
+        if (( _zsh_mouse_pixel_capability == 1 )); then encoding=1016; fi
+    fi
+    _zsh_mouse_reset=$'\e[?'${tracking}$'l\e[?'${encoding}l
     if ! _zsh_mouse_arm_reset; then
         _zsh_mouse_set_status 'ZLE terminal cleanup parameter is unavailable'
         return 0
     fi
-    _zsh_mouse_mode=$tracking
-    if _zsh_mouse_write $'\e[?1006h\e[?'${tracking}h; then
+    _zsh_mouse_mode=$tracking _zsh_mouse_encoding=$encoding
+    if _zsh_mouse_write $'\e[?'${encoding}$'h\e[?'${tracking}h; then
         _zsh_mouse_set_status active
     else
         _zsh_mouse_release
@@ -116,7 +127,7 @@ _zsh_mouse_finished() {
         _zsh_mouse_disarm_reset
         _zsh_mouse_set_status 'ready at the next ZLE prompt'
     fi
-    _zsh_mouse_mode=0 _zsh_mouse_pressed=0 _zsh_mouse_clicks=0
+    _zsh_mouse_mode=0 _zsh_mouse_encoding=0 _zsh_mouse_pressed=0 _zsh_mouse_clicks=0
     return 0
 }
 
@@ -134,7 +145,7 @@ _zsh_mouse_setup() {
     builtin autoload -Uz add-zle-hook-widget add-zsh-hook
     builtin zle -N _zsh_mouse_widget &&
         builtin zle -N _zsh_mouse_late_report || return 1
-    if ! _zsh_mouse_bind; then
+    if ! _zsh_mouse_native_mode && ! _zsh_mouse_bind; then
         _zsh_mouse_blocked=1
         _zsh_mouse_set_status 'a mouse key binding is already in use'
     fi

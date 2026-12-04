@@ -56,16 +56,6 @@ _zsh_mouse_read_csi() {
     return 1
 }
 
-_zsh_mouse_parse_cell_size() {
-    local MATCH pattern=$'^\e\\[6;([0-9]{1,4});([0-9]{1,4})t$'
-    local -a match mbegin mend
-    integer MBEGIN MEND
-    [[ $1 =~ $pattern ]] || return 1
-    cell_height=$(( 10#$match[1] ))
-    cell_width=$(( 10#$match[2] ))
-    return 0
-}
-
 _zsh_mouse_read_modes() {
     setopt localoptions
     unsetopt multibyte
@@ -76,42 +66,29 @@ _zsh_mouse_read_modes() {
     integer MBEGIN MEND read_count=0 in_paste=0
     local -a mbegin mend
     local pattern=$'^\e\\[\\?([0-9]{1,4});([0-4])\\$y$'
-    integer query_geometry=0
-    if (( _zsh_mouse_pixel_capability == 0 )) && [[ -z $TMUX && -z $STY ]]; then
-        query_geometry=1
-        requests=$'\e[16t'
-    fi
     for mode in "${_zsh_mouse_modes[@]}"; do requests+=$'\e[?'${mode}'$p'; done
     _zsh_mouse_write "$requests" || return 1
     while _zsh_mouse_read_csi; do
         replay+=$skipped
         if [[ $packet =~ $pattern && ${_zsh_mouse_modes[(Ie)$match[1]]} != 0 ]]; then
             mode_states[$match[1]]=$match[2]
-        elif (( ! query_geometry )) || ! _zsh_mouse_parse_cell_size "$packet"; then
+            (( ${#mode_states} == ${#_zsh_mouse_modes} )) && return 0
+        else
             replay+=$packet
-        fi
-        if (( ${#mode_states} == ${#_zsh_mouse_modes} )); then
-            if (( ! query_geometry || (cell_width && cell_height) )) ||
-               [[ $mode_states[1016] != 2 ]]; then
-                return 0
-            fi
         fi
     done
     replay+=$skipped
-    (( ${#mode_states} == ${#_zsh_mouse_modes} ))
+    return 1
 }
 
 _zsh_mouse_query_cursor() {
-    local requests=''
-    if [[ ${1-} == pixels ]]; then requests=$'\e[16t'; fi
     # A mode reply and two matching CPRs distinguish a position report
     # from the same bytes emitted by some modified function keys.
-    if _zsh_mouse_write "$requests"$'\e[?'${_zsh_mouse_encoding}$'$p\e[6n\e[6n' &&
-       _zsh_mouse_read_cursor_frame 0 "$_zsh_mouse_encoding" "${1-}"; then
+    if _zsh_mouse_write $'\e[?1006$p\e[6n\e[6n' && _zsh_mouse_read_cursor_frame 0; then
         return 0
     fi
     cursor_report_failed=1
-    _zsh_mouse_late_cursor=$_zsh_mouse_encoding
+    _zsh_mouse_late_cursor=1
     return 1
 }
 
@@ -121,32 +98,24 @@ _zsh_mouse_read_cursor_frame() {
     local -F deadline=$(( EPOCHREALTIME + 0.12 ))
     local packet skipped candidate='' pending_keys='' MATCH
     local -a match mbegin mend
-    integer MBEGIN MEND read_count=0 in_paste=0 framed=$1 have_position=0
+    integer MBEGIN MEND read_count=0 in_paste=0 framed=$1
     local pattern=$'^\e\\[([0-9]{1,5});([0-9]{1,5})R$'
-    local marker=$'\e[?'${2}';1$y'
+    local marker=$'\e[?1006;1$y'
 
     while _zsh_mouse_read_csi; do
-        if [[ ${3-} == pixels ]] && _zsh_mouse_parse_cell_size "$packet"; then
-            if [[ -n $candidate ]]; then pending_keys+=$skipped
-            else replay+=$skipped
-            fi
-            (( have_position && cell_height && cell_width )) && return 0
-        elif [[ $packet == "$marker" ]]; then
+        if [[ $packet == "$marker" ]]; then
             replay+=$candidate$pending_keys$skipped
             candidate='' pending_keys=''
             framed=1
-        elif (( framed && ! have_position )) && [[ $packet =~ $pattern ]]; then
+        elif (( framed )) && [[ $packet =~ $pattern ]]; then
             if [[ $packet == "$candidate" ]]; then
                 replay+=$pending_keys$skipped
                 row=$(( 10#$match[1] ))
                 column=$(( 10#$match[2] ))
-                (( row >= 1 && row <= height && column >= 1 && column <= columns )) || return 1
-                [[ ${3-} != pixels ]] && return 0
-                (( cell_height && cell_width )) && return 0
-                # The terminal may answer the size request on another queue.
-                have_position=1
-                candidate='' pending_keys=''
-                continue
+                if (( row >= 1 && row <= height && column >= 1 && column <= columns )); then
+                    return 0
+                fi
+                return 1
             fi
             replay+=$candidate$pending_keys$skipped
             candidate=$packet pending_keys=''
@@ -157,7 +126,7 @@ _zsh_mouse_read_cursor_frame() {
         fi
     done
     replay+=$candidate$pending_keys$skipped
-    (( have_position ))
+    return 1
 }
 
 # A whole response can arrive after the synchronous deadline. Recognize
@@ -180,11 +149,9 @@ _zsh_mouse_late_report() {
         replay+=$byte
         [[ $byte == y ]] || return 0
         replay=''
-        if (( _zsh_mouse_late_cursor && state == 1 )) &&
-           [[ $KEYS == $'\e[?'"$_zsh_mouse_late_cursor"';' ]]; then
-            integer encoding=$_zsh_mouse_late_cursor
+        if (( _zsh_mouse_late_cursor && state == 1 )) && [[ $KEYS == $'\e[?1006;' ]]; then
             _zsh_mouse_late_cursor=0
-            _zsh_mouse_read_cursor_frame 1 "$encoding" || :
+            _zsh_mouse_read_cursor_frame 1 || :
         fi
     } always {
         if [[ -n $replay ]]; then builtin zle -U "$replay"; fi
@@ -194,15 +161,14 @@ _zsh_mouse_late_report() {
 
 # Parse bounded decimal SGR fields before using them in arithmetic.
 _zsh_mouse_parse() {
-    local MATCH pattern='^([0-9]{1,3});(-?[0-9]{1,5});(-?[0-9]{1,5})([Mm])$'
+    local MATCH pattern='^([0-9]{1,3});([0-9]{1,5});([0-9]{1,5})([Mm])$'
     local -a match mbegin mend
     integer MBEGIN MEND
     [[ $1 =~ $pattern ]] || return 1
-    [[ $match[2] != -* && $match[3] != -* ]] || return 1
     integer flags=$(( 10#$match[1] ))
     mouse_x=$(( 10#$match[2] ))
     mouse_y=$(( 10#$match[3] ))
-    (( flags <= 255 && (_zsh_mouse_encoding == 1016 || (mouse_x > 0 && mouse_y > 0)) )) || return 1
+    (( flags <= 255 && mouse_x > 0 && mouse_y > 0 )) || return 1
     mouse_button=$(( (flags & 3) + (flags & 192) ))
     mouse_modifiers=$(( flags & 28 ))
     mouse_motion=$(( (flags & 32) != 0 ))
@@ -220,7 +186,7 @@ _zsh_mouse_read_event() {
     for (( i=0; i<32; ++i )); do
         _zsh_mouse_read_byte || return 1
         case $byte in
-            ([0-9]|';'|'-') payload+=$byte ;;
+            ([0-9]|';') payload+=$byte ;;
             (M|m) _zsh_mouse_parse "$payload$byte"; return $? ;;
             (*)
                 # An interrupted frame must not eat the next key.
@@ -234,9 +200,9 @@ _zsh_mouse_read_event() {
 
 _zsh_mouse_select_word() {
     local word_chars=$WORDCHARS
-    integer first=$clicked_offset last=$clicked_offset length=${#BUFFER}
-    (( clicked_offset < length )) || return 1
-    local character=$BUFFER[clicked_offset+1]
+    integer first=$target last=$target length=${#BUFFER}
+    (( target < length )) || return 1
+    local character=$BUFFER[target+1]
     if [[ $character != [[:alnum:]_] && $word_chars != *"$character"* ]]; then return 1; fi
     while (( first > 0 )); do
         character=$BUFFER[first]
@@ -254,14 +220,14 @@ _zsh_mouse_select_word() {
 }
 
 _zsh_mouse_select_line() {
-    integer first=$clicked_offset last=$clicked_offset length=${#BUFFER}
+    integer first=$target last=$target length=${#BUFFER}
     while (( first > 0 )) && [[ $BUFFER[first] != $'\n' ]]; do (( --first )); done
     while (( last < length )) && [[ $BUFFER[last+1] != $'\n' ]]; do (( ++last )); done
     MARK=$first CURSOR=$last REGION_ACTIVE=$(( first != last ))
 }
 
 _zsh_mouse_handle_event() {
-    integer target clicked_offset cursor_report_failed=0
+    integer target cursor_report_failed=0
     (( mouse_button == 0 )) || return 0
     if (( mouse_release )); then
         _zsh_mouse_pressed=0

@@ -41,7 +41,7 @@ test_mouse_parser() {
 
 test_layout() {
     integer height=10 combine=1
-    local -A layout_cells layout_after
+    local -A layout_cells
     local -a layout_rows layout_columns
 
     _zsh_mouse_layout $'ab\ncd' 10 4
@@ -54,7 +54,6 @@ test_layout() {
     assert_equal "${layout_cells[0,10]-}" '' 'wide character wrap padding'
     assert_equal "${layout_cells[1,1]},${layout_cells[1,2]},${layout_cells[1,3]}" \
         '5,5,6' 'both cells of a Japanese character'
-    assert_equal "${layout_after[1,1]-},${layout_after[1,2]-}" ',6' 'wide character caret boundary'
     layout_cells=() layout_rows=() layout_columns=()
     _zsh_mouse_layout $'e\u0301\t🐈' 16 4
     assert_equal "${layout_cells[0,4]},${layout_cells[0,7]},${layout_cells[0,9]},${layout_cells[0,10]}" \

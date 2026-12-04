@@ -1,9 +1,9 @@
 # zsh-mouse
 
-Click within an editable command line to move its cursor. zsh-mouse runs
-in interactive Zsh 5.9 or later on macOS and Linux using standard modules.
-It can leave mouse input to your terminal or use SGR mouse reports to act
-directly on the Zsh Line Editor (ZLE).
+Click an editable character in your terminal to place the Zsh Line Editor
+(ZLE) cursor before it. zsh-mouse runs in interactive Zsh on macOS and Linux
+using standard Zsh modules. It requires Zsh 5.9 or later and a terminal that
+reports its mouse modes and supports SGR cell-coordinate mouse events.
 
 ## Install
 
@@ -21,43 +21,21 @@ select `zsh-mouse.plugin.zsh` as the entry point.
 
 ## Use
 
-### Native terminal selection
-
-The default `auto` mode leaves mouse input to Ghostty 1.3 and later in a
-direct local session. With Ghostty's Zsh shell integration and
-`cursor-click-to-move = true`, left-click moves the cursor and ordinary
-left-drag selects terminal text for copying, including scrollback. The
-terminal keeps its usual I-beam pointer and its own click precision.
-
-Use `ZSH_MOUSE_MODE=native` to keep ordinary terminal selection and the
-terminal's pointer in any emulator. Cursor movement then uses the
-emulator's own feature where available, such as Option-click in iTerm2.
-
-### ZLE editing
-
-Set `ZSH_MOUSE_MODE=report` before sourcing to use the plugin's cursor
-movement and editable selection, including in Ghostty.
-
-- Click the left half of a character to move before it and the right half
-  to move after it when pixel reports and cell dimensions are available.
-  With cell coordinates, the first and second cells of a double-width
-  character give the same two choices. Single-cell characters use their
-  leading edge in this fallback.
+- Left-click a character to put the cursor before it. Both cells of a
+  double-width character go to the same offset.
 - Click the caret cell immediately after the buffer to move to the end.
   Clicks in the prompt, right prompt, suggestion text, or scrollback are
   outside the editable buffer.
-- Left-drag selects an editable ZLE region by default when mode 1002 is
-  available. Shift-click extends the region if the terminal forwards the
-  modifier. Double- and triple-click selection can be enabled separately.
+- Shift-click extends the region if the terminal forwards the Shift
+  modifier. Drag selection and repeated-click selection are optional.
 - In Vi command mode, clicks move the cursor within the rules of that
   keymap. Selection gestures are available in Emacs and Vi insert mode.
 
-Set overrides before sourcing the plugin. This example enables the
-plugin's editable selection gestures.
+Set any overrides before sourcing the plugin. The following example
+enables all selection gestures and leaves debug diagnostics off.
 
 ```zsh
 ZSH_MOUSE_ENABLED=true
-ZSH_MOUSE_MODE=report
 ZSH_MOUSE_DRAG_SELECT=true
 ZSH_MOUSE_DOUBLE_CLICK=true
 ZSH_MOUSE_DEBUG=false
@@ -66,8 +44,7 @@ ZSH_MOUSE_DEBUG=false
 | Setting | Default | Effect |
 | --- | --- | --- |
 | `ZSH_MOUSE_ENABLED` | `true` | Requests mouse reporting while ZLE reads a command. |
-| `ZSH_MOUSE_MODE` | `auto` | Uses native terminal behavior in direct Ghostty 1.3+ sessions and reporting elsewhere. `native` and `report` explicitly choose the behavior. |
-| `ZSH_MOUSE_DRAG_SELECT` | `true` | Extends the editable region while dragging in report mode when mode 1002 is available. |
+| `ZSH_MOUSE_DRAG_SELECT` | `false` | Extends the region while the left button is held when mode 1002 is available. |
 | `ZSH_MOUSE_DOUBLE_CLICK` | `false` | Selects a word on a double-click or the logical input line on a triple-click. |
 | `ZSH_MOUSE_DEBUG` | `false` | Includes the latest diagnostic in `zsh-mouse status`. |
 
@@ -81,19 +58,16 @@ zsh-mouse help
 
 `enable` retries terminal detection after a failed probe. `disable` also
 works from a ZLE widget and relinquishes the terminal modes immediately.
-These commands control the plugin's reporting. Native click-to-move follows
-the terminal's settings.
 At a shell prompt, `status` reports the most recent terminal state since
 the line editor has already stopped by the time the command runs.
 
 ## Terminal selection and display limits
 
-In report mode, use your terminal's mouse-reporting bypass modifier to
-select terminal text or scroll through history. This is commonly Shift,
+Use your terminal's mouse-reporting bypass modifier to select text or use
+mouse actions such as scrolling through history. This is commonly Shift,
 while VS Code commonly uses Alt or Option. If Shift bypasses reporting,
-Shift-click cannot extend the ZLE region. The reporting protocol routes
-plain drags to ZLE, so modifier-free terminal selection and normal
-pointer behavior are available through native mode.
+Shift-click cannot extend the ZLE region. `zsh-mouse disable` returns mouse
+interaction to the terminal for the session.
 
 ASCII, Japanese and other wide characters, tabs, explicit newlines, soft
 wraps, and common standalone emoji are supported when Zsh and the terminal

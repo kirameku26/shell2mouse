@@ -15,3 +15,13 @@ _zsh_mouse_character() {
     fi
     return 0
 }
+
+# When sent literally, these code points can change the terminal's cell
+# layout independently of ZLE's per-character widths.
+_zsh_mouse_width_changing_codepoint() {
+    (( $1 == 0x200d || $1 == 0x20e3 ||
+       ($1 >= 0xfe00 && $1 <= 0xfe0f) ||
+       ($1 >= 0x1f1e6 && $1 <= 0x1f1ff) ||
+       ($1 >= 0x1f3fb && $1 <= 0x1f3ff) ||
+       ($1 >= 0xe0020 && $1 <= 0xe007f) ))
+}

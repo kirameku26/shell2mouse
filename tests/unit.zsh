@@ -58,8 +58,18 @@ test_layout() {
     _zsh_mouse_layout $'e\u0301\t🐈' 16 4
     assert_equal "${layout_cells[0,4]},${layout_cells[0,7]},${layout_cells[0,9]},${layout_cells[0,10]}" \
         '0,2,3,3' 'combining accent, tab, and emoji'
+    _zsh_mouse_layout 'x👍🏽' 16 4
+    assert_equal "$?" 1 'literal emoji modifier can change layout'
+    _zsh_mouse_layout 'x🇯🇵' 16 4
+    assert_equal "$?" 1 'literal regional indicators can change layout'
+    _zsh_mouse_layout $'x☺\ufe0f' 16 4
+    assert_equal "$?" 1 'an attached variation selector can change layout'
+    combine=0
+    layout_cells=() layout_rows=() layout_columns=()
     _zsh_mouse_layout $'x👩\u200d💻' 16 4
-    assert_equal "$?" 1 'ambiguous grapheme'
+    assert_equal "$?" 0 'escape rendering leaves the emoji separated'
+    assert_equal "${layout_cells[0,7]},${layout_cells[0,12]},${layout_cells[0,13]}" \
+        '2,2,3' 'escape cells map to the joiner'
     _zsh_mouse_layout $'1\n2\n3\n4\n5\n6\n7\n8\n9\n10' 16 4
     assert_equal "$?" 1 'layout reaching the viewport limit'
 }

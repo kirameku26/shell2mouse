@@ -9,7 +9,7 @@ if [[ -o interactive && ${_zsh_mouse_loaded:-0} != 1 ]]; then
         fi
         builtin zmodload zsh/datetime zsh/zle || return 1
         local directory=${1:A:h} part
-        for part in config unicode cursor mouse hooks; do
+        for part in config unicode cursor mouse native hooks; do
             builtin source "$directory/src/$part.zsh" || return
         done
         _zsh_mouse_setup || return

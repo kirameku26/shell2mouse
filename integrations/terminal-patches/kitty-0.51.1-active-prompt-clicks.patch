@@ -1,0 +1,181 @@
+--- a/kitty/child.py
++++ b/kitty/child.py
+@@ -565,6 +565,7 @@
+         elif opts.terminfo_type == 'direct':
+             env['TERMINFO'] = base64_terminfo_data()
+         env['KITTY_INSTALLATION_DIR'] = kitty_base_dir
++        env['KITTY_ZSH_MOUSE'] = '1'
+         path: str | None = env.get('PATH', DELETE_ENV_VAR)
+         if self.hold and (not path or path is DELETE_ENV_VAR):
+             # The hold kitten looks up the program in Go, which does not search
+--- a/kitty/screen.h
++++ b/kitty/screen.h
+@@ -196,9 +196,11 @@
+             unsigned int uses_special_keys_for_cursor_movement : 1;
+             unsigned int supports_click_events : 1;
+             unsigned int relative_click_events : 1;
++            unsigned int click_session_required : 1;
+         };
+         unsigned int val;
+     } prompt_settings;
++    bool shell_edit_active;
+     char display_window_char;
+     ProgressBarState progress_state;
+     uint8_t progress_percent;                   // 0-100
+--- a/kitty/screen.c
++++ b/kitty/screen.c
+@@ -245,6 +245,7 @@
+     self->progress_percent = 0;
+     self->progress_indeterminate_anim_at = 0;
+     self->prompt_settings.val = 0;
++    self->shell_edit_active = false;
+     self->last_graphic_char = 0;
+     self->main_savepoint.is_valid = false;
+     self->alt_savepoint.is_valid = false;
+@@ -3889,6 +3890,7 @@
+         if (strcmp(token, "k=s") == 0) *pk = SECONDARY_PROMPT;
+         else if (strcmp(token, "redraw=0") == 0) self->prompt_settings.redraws_prompts_at_all = 0;
+         else if (strcmp(token, "special_key=1") == 0) self->prompt_settings.uses_special_keys_for_cursor_movement = 1;
++        else if (strcmp(token, "click_session=1") == 0) self->prompt_settings.click_session_required = 1;
+         else if (strcmp(token, "click_events=1") == 0) {
+             self->prompt_settings.supports_click_events = 1;
+             self->prompt_settings.relative_click_events = 0;
+@@ -3923,7 +3925,13 @@
+                     CALLBACK("cmd_output_marking", "O", Py_False);
+                 }
+             } break;
++            case 'B': {
++                // A shell can close click delivery without replacing prompt marks.
++                if (strcmp(buf, "B;click_events=1") == 0) self->shell_edit_active = true;
++                else if (strcmp(buf, "B;click_events=0") == 0) self->shell_edit_active = false;
++            } break;
+             case 'C': {
++                self->shell_edit_active = false;
+                 self->linebuf->line_attrs[self->cursor->y].prompt_kind = OUTPUT_START;
+                 self->command_state.running = true;
+                 self->command_state.started_at = monotonic();
+--- a/kitty/mouse.c
++++ b/kitty/mouse.c
+@@ -843,12 +843,17 @@
+ bool
+ move_cursor_to_mouse_if_at_shell_prompt(Window *w) {
+     Screen *screen = w->render_data.screen;
++    if (screen->prompt_settings.click_session_required && !screen->shell_edit_active) return false;
++    // The mouse position describes the visible viewport. The prompt
++    // and cursor use active-screen coordinates, even during scrollback.
++    MousePosition mpos = w->mouse_pos;
++    if (mpos.cell_y < screen->scrolled_by) return false;
++    mpos.cell_y -= screen->scrolled_by;
+     int y = screen_cursor_at_a_shell_prompt(screen);
+-    if (y < 0 || (unsigned)y > w->mouse_pos.cell_y) return false;
++    if (y < 0 || (unsigned)y > mpos.cell_y) return false;
+ 
+     bool is_relative;
+     if (screen_prompt_supports_click_events(screen, &is_relative)) {
+-        MousePosition mpos = w->mouse_pos;
+         if (is_relative) mpos.cell_y -= y;
+         int sz = encode_mouse_event_impl(&mpos, SGR_PROTOCOL, 1, PRESS, 0);
+         if (sz > 0) {
+@@ -858,7 +863,7 @@
+         }
+         return false;
+     } else {
+-        return screen_fake_move_cursor_to_position(screen, w->mouse_pos.cell_x, w->mouse_pos.cell_y);
++        return screen_fake_move_cursor_to_position(screen, mpos.cell_x, mpos.cell_y);
+     }
+ }
+ 
+@@ -2030,6 +2035,18 @@
+     MousePosition mpos = {.cell_x = x - 1, .cell_y = y - 1};
+     int sz = encode_mouse_event_impl(&mpos, mouse_tracking_protocol, button, action, mods);
+     return PyUnicode_FromStringAndSize(mouse_event_buf, sz);
++}
++
++static PyObject *
++mock_prompt_click(PyObject *self UNUSED, PyObject *args) {
++    PyObject *capsule;
++    unsigned int x, y;
++    if (!PyArg_ParseTuple(args, "O!II", &PyCapsule_Type, &capsule, &x, &y)) return NULL;
++    Window *w = PyCapsule_GetPointer(capsule, "Window");
++    if (!w) return NULL;
++    w->mouse_pos.cell_x = x;
++    w->mouse_pos.cell_y = y;
++    return PyBool_FromLong(move_cursor_to_mouse_if_at_shell_prompt(w));
+ }
+ 
+ static PyObject *
+@@ -2280,6 +2297,7 @@
+     METHODB(update_mock_pointer, METH_VARARGS),
+     METHODB(send_mock_scroll_event_to_window, METH_VARARGS),
+     METHODB(mock_mouse_selection, METH_VARARGS),
++    METHODB(mock_prompt_click, METH_VARARGS),
+     {NULL, NULL, 0, NULL} /* Sentinel */
+ };
+ 
+--- a/kitty_tests/mouse.py
++++ b/kitty_tests/mouse.py
+@@ -16,6 +16,7 @@
+     MOUSE_SELECTION_WORD_AND_LINE_FROM_POINT,
+     create_mock_window,
+     mock_mouse_selection,
++    mock_prompt_click,
+     send_mock_mouse_event_to_window,
+     send_mock_scroll_event_to_window,
+     set_options,
+@@ -42,6 +43,56 @@
+ 
+ 
+ class TestMouse(BaseTest):
++    def test_prompt_click_coordinates_during_scrollback(self):
++        for mode, expected_row in ((1, 2), (2, 1)):
++            with self.subTest(mode=mode):
++                s = self.create_screen(cols=20)
++                parse_bytes(s, b'history\r\n' * 8)
++                marker = f'\x1b[2;1H\x1b]133;A;click_events={mode}\x07'
++                parse_bytes(s, marker.encode() + b'prompt first\r\nsecond')
++                w = create_mock_window(s)
++                self.assertEqual(s.cursor.y, 2)
++                expected = f'\x1b[<0;9;{expected_row}M'.encode()
++
++                self.assertTrue(mock_prompt_click(w, 8, 1))
++                self.assertEqual(s.callbacks.wtcbuf, expected)
++                s.callbacks.wtcbuf = b''
++                self.assertTrue(s.scroll(2, True))
++
++                self.assertFalse(mock_prompt_click(w, 8, 1))  # history
++                self.assertFalse(mock_prompt_click(w, 8, 2))  # active row above prompt
++                self.assertEqual(s.callbacks.wtcbuf, b'')
++                self.assertTrue(mock_prompt_click(w, 8, 3))
++                self.assertEqual(s.callbacks.wtcbuf, expected)
++
++    def test_prompt_click_session_preserves_the_prompt_mark(self):
++        s = self.create_screen(cols=25)
++        w = create_mock_window(s)
++        start_prompt = b'\x1b]133;A;click_events=1;click_session=1\x07'
++        open_edit = b'\x1b]133;B;click_events=1\x07'
++        close_edit = b'\x1b]133;B;click_events=0\x07'
++        parse_bytes(s, start_prompt + b'prompt first\r\nsecond')
++        self.assertTrue(s.cursor_at_prompt())
++        self.assertFalse(mock_prompt_click(w, 8, 0))
++        self.assertEqual(s.callbacks.wtcbuf, b'')
++
++        parse_bytes(s, open_edit)
++        self.assertTrue(mock_prompt_click(w, 8, 0))
++        self.assertEqual(s.callbacks.wtcbuf, b'\x1b[<0;9;1M')
++        s.callbacks.wtcbuf = b''
++        parse_bytes(s, close_edit)
++        self.assertFalse(mock_prompt_click(w, 8, 0))
++        self.assertTrue(s.cursor_at_prompt())
++        self.assertEqual(s.callbacks.wtcbuf, b'')
++
++        parse_bytes(s, open_edit + b'\r\n\x1b]133;C;cmdline=check\x07')
++        self.assertFalse(mock_prompt_click(w, 8, 2))
++        parse_bytes(s, start_prompt + b'new prompt')
++        self.assertFalse(mock_prompt_click(w, 8, 2))
++        parse_bytes(s, b'\x1b]133;A;click_events=1\x07')
++        self.assertTrue(mock_prompt_click(w, 8, 2))
++        self.assertEqual(s.callbacks.wtcbuf, b'\x1b[<0;9;3M')
++
+     def test_link_hover_modifiers(self):
+         s = self.create_screen(cols=60)
+         s.draw('https://example.invalid/')

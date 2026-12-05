@@ -1,0 +1,248 @@
+diff --git a/src/vs/workbench/contrib/terminal/browser/terminalInstance.ts b/src/vs/workbench/contrib/terminal/browser/terminalInstance.ts
+--- a/src/vs/workbench/contrib/terminal/browser/terminalInstance.ts
++++ b/src/vs/workbench/contrib/terminal/browser/terminalInstance.ts
+@@ -835,6 +835,11 @@
+ 			xtermColorProvider: this._scopedInstantiationService.createInstance(TerminalInstanceColorProvider, this._targetRef),
+ 			capabilities: this.capabilities,
+ 			shellIntegrationNonce: this._processManager.shellIntegrationNonce,
++			promptClickOptions: this._processManager.remoteAuthority ? undefined : {
++				nonce: this._processManager.zlePromptClickNonce,
++				hasPendingOutput: () => this._latestXtermWriteData !== this._latestXtermParseData ||
++					this._isExiting || this._processManager.isDisconnected,
++			},
+ 			disableShellIntegrationReporting,
+ 		}, this.onDidExecuteText);
+ 		this.xterm = xterm;
+@@ -1610,6 +1615,7 @@
+ 		this._register(processManager.onProcessReplayComplete(() => this._onProcessReplayComplete.fire()));
+ 		this._register(processManager.onEnvironmentVariableInfoChanged(e => this._onEnvironmentVariableInfoChanged(e)));
+ 		this._register(processManager.onPtyDisconnect(() => {
++			this.xterm?.endZlePromptClicks();
+ 			if (this.xterm) {
+ 				this.xterm.raw.options.disableStdin = true;
+ 			}
+@@ -1747,6 +1753,7 @@
+ 		}
+ 
+ 		this._isExiting = true;
++		this.xterm?.endZlePromptClicks();
+ 
+ 		await this._flushXtermData();
+ 
+@@ -1920,6 +1927,8 @@
+ 				await new Promise<void>(r => this._writeInitialText(xterm, r));
+ 			}
+ 
++			xterm.endZlePromptClicks();
++
+ 			// Clean up waitOnExit state
+ 			if (this._isExiting && this._shellLaunchConfig.waitOnExit) {
+ 				xterm.raw.options.disableStdin = false;
+diff --git a/src/vs/workbench/contrib/terminal/browser/terminalProcessManager.ts b/src/vs/workbench/contrib/terminal/browser/terminalProcessManager.ts
+--- a/src/vs/workbench/contrib/terminal/browser/terminalProcessManager.ts
++++ b/src/vs/workbench/contrib/terminal/browser/terminalProcessManager.ts
+@@ -86,6 +86,7 @@
+ 	backend: ITerminalBackend | undefined;
+ 	readonly capabilities = this._register(new TerminalCapabilityStore());
+ 	readonly shellIntegrationNonce: string;
++	readonly zlePromptClickNonce = generateUuid();
+ 	processReadyTimestamp: number = 0;
+ 
+ 	private _isDisposed: boolean = false;
+@@ -103,6 +104,7 @@
+ 	private _dataFilter: SeamlessRelaunchDataFilter;
+ 	private _processListeners?: IDisposable[];
+ 	private _isDisconnected: boolean = false;
++	get isDisconnected(): boolean { return this._isDisconnected; }
+ 
+ 	private _processTraits: IProcessReadyEvent | undefined;
+ 	private _shellLaunchConfig?: IShellLaunchConfig;
+@@ -599,6 +601,9 @@
+ 		);
+ 
+ 		const env = await this._resolveEnvironment(backend, variableResolver, shellLaunchConfig);
++		if (!shellLaunchConfig.strictEnv && !isWindows) {
++			env['VSCODE_ZSH_MOUSE_NONCE'] = this.zlePromptClickNonce;
++		}
+ 
+ 		const options: ITerminalProcessOptions = {
+ 			shellIntegration: {
+diff --git a/src/vs/workbench/contrib/terminal/browser/xterm/xtermTerminal.ts b/src/vs/workbench/contrib/terminal/browser/xterm/xtermTerminal.ts
+--- a/src/vs/workbench/contrib/terminal/browser/xterm/xtermTerminal.ts
++++ b/src/vs/workbench/contrib/terminal/browser/xterm/xtermTerminal.ts
+@@ -29,6 +29,7 @@
+ import { ShellIntegrationAddon } from '../../../../../platform/terminal/common/xterm/shellIntegrationAddon.js';
+ import { IInstantiationService } from '../../../../../platform/instantiation/common/instantiation.js';
+ import { DecorationAddon } from './decorationAddon.js';
++import { ZlePromptClicks } from './zlePromptClicks.js';
+ import { ITerminalCapabilityStore, ITerminalCommand, TerminalCapability } from '../../../../../platform/terminal/common/capabilities/capabilities.js';
+ import { Emitter, Event } from '../../../../../base/common/event.js';
+ import { ITelemetryService } from '../../../../../platform/telemetry/common/telemetry.js';
+@@ -95,6 +96,7 @@
+ 	capabilities: ITerminalCapabilityStore;
+ 	/** The shell integration nonce to verify data coming from SI is trustworthy. */
+ 	shellIntegrationNonce?: string;
++	promptClickOptions?: { nonce: string; hasPendingOutput: () => boolean };
+ 	/** Whether to disable shell integration telemetry reporting. */
+ 	disableShellIntegrationReporting?: boolean;
+ 	/** The object that imports xterm addons, set this to inject an importer in tests. */
+@@ -121,6 +123,7 @@
+ 	/** The raw xterm.js instance */
+ 	readonly raw: RawXtermTerminal;
+ 	private _core: IXtermCore;
++	private readonly _zlePromptClicks?: ZlePromptClicks;
+ 	private readonly _xtermAddonLoader: XtermAddonImporter;
+ 	private readonly _xtermColorProvider: IXtermColorProvider;
+ 	private readonly _capabilities: ITerminalCapabilityStore;
+@@ -340,6 +343,10 @@
+ 		}
+ 		this._shellIntegrationAddon = new ShellIntegrationAddon(options.shellIntegrationNonce ?? '', options.disableShellIntegrationReporting, this._onDidExecuteText, this._telemetryService, this._logService);
+ 		this.raw.loadAddon(this._shellIntegrationAddon);
++		if (options.promptClickOptions) {
++			this._zlePromptClicks = this._register(new ZlePromptClicks(this.raw,
++				options.promptClickOptions.nonce, options.promptClickOptions.hasPendingOutput));
++		}
+ 		this._xtermAddonLoader.importAddon('clipboard').then(ClipboardAddon => {
+ 			if (this._store.isDisposed) {
+ 				return;
+@@ -548,7 +555,11 @@
+ 		this._attached = { container, options };
+ 		// Screen must be created at this point as xterm.open is called
+ 		// eslint-disable-next-line eslint-js/no-restricted-syntax
+-		return this._attached?.container.querySelector('.xterm-screen')!;
++		const screen = container.querySelector<HTMLElement>('.xterm-screen')!;
++		if (this._zlePromptClicks) {
++			ad.add(this._zlePromptClicks.attach(screen, this.raw.element));
++		}
++		return screen;
+ 	}
+ 
+ 	private _setFocused(isFocused: boolean) {
+@@ -830,7 +841,12 @@
+ 		this._accessibilitySignalService.playSignal(AccessibilitySignal.clear);
+ 	}
+ 
++	endZlePromptClicks(): void {
++		this._zlePromptClicks?.reset();
++	}
++
+ 	reset(): void {
++		this.endZlePromptClicks();
+ 		this.raw.reset();
+ 	}
+ 
+diff --git a/src/vs/workbench/contrib/terminal/browser/xterm/zlePromptClicks.ts b/src/vs/workbench/contrib/terminal/browser/xterm/zlePromptClicks.ts
+new file mode 100644
+--- /dev/null
++++ b/src/vs/workbench/contrib/terminal/browser/xterm/zlePromptClicks.ts
+@@ -0,0 +1,110 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) kirameku.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import type { Terminal } from '@xterm/xterm';
++import { addDisposableListener } from '../../../../../base/browser/dom.js';
++import { Disposable, DisposableStore } from '../../../../../base/common/lifecycle.js';
++
++/** Reports a completed left click without taking over xterm's selection or mouse protocol. */
++export class ZlePromptClicks extends Disposable {
++	private _active = false;
++	private _press: { x: number; y: number; startX: number; startY: number; rect: DOMRect } | undefined;
++
++	constructor(private readonly _terminal: Terminal, nonce: string, private readonly _hasPendingOutput: () => boolean) {
++		super();
++		this._register(_terminal.parser.registerOscHandler(633, data => {
++			const [command, suppliedNonce, state, extra] = data.split(';', 4);
++			if (command !== 'ZshMouse') {
++				return false;
++			}
++			if (nonce && suppliedNonce === nonce && extra === undefined && (state === '0' || state === '1')) {
++				this._active = state === '1';
++				this._press = undefined;
++			}
++			return true;
++		}));
++		this._register(_terminal.parser.registerEscHandler({ final: 'c' }, () => {
++			this.reset();
++			return false;
++		}));
++		const cancelPress = () => this._press = undefined;
++		this._register(_terminal.onData(cancelPress));
++		this._register(_terminal.onWriteParsed(cancelPress));
++		this._register(_terminal.onScroll(cancelPress));
++		this._register(_terminal.onResize(cancelPress));
++		this._register(_terminal.buffer.onBufferChange(cancelPress));
++	}
++
++	reset(): void {
++		this._active = false;
++		this._press = undefined;
++	}
++
++	attach(screen: HTMLElement, element: HTMLElement): DisposableStore {
++		const listeners = new DisposableStore();
++		const cancelPress = () => this._press = undefined;
++		cancelPress();
++		listeners.add(addDisposableListener(screen, 'pointerdown', event => {
++			cancelPress();
++			if (event.pointerType !== 'mouse' || !event.isPrimary || event.buttons !== 1 || !this._isPlainButton(event)) {
++				return;
++			}
++			const rect = screen.getBoundingClientRect();
++			const cell = this._cellAt(event, rect, screen);
++			if (cell) {
++				this._press = { ...cell, startX: event.clientX, startY: event.clientY, rect };
++			}
++		}, true));
++		listeners.add(addDisposableListener(screen, 'pointermove', event => {
++			if (this._press && Math.hypot(event.clientX - this._press.startX, event.clientY - this._press.startY) >= 3) {
++				cancelPress();
++			}
++		}, true));
++		listeners.add(addDisposableListener(screen, 'pointerleave', cancelPress));
++		listeners.add(addDisposableListener(screen, 'pointercancel', cancelPress));
++		listeners.add(addDisposableListener(element, 'wheel', cancelPress, true));
++		listeners.add(addDisposableListener(element, 'keydown', cancelPress, true));
++		listeners.add(addDisposableListener(element, 'focusout', cancelPress));
++		listeners.add(addDisposableListener(screen, 'click', event => {
++			const press = this._press;
++			cancelPress();
++			if (!press || event.detail !== 1 || !this._isPlainButton(event) || event.defaultPrevented || this._terminal.hasSelection()) {
++				return;
++			}
++			const rect = screen.getBoundingClientRect();
++			if (rect.x !== press.rect.x || rect.y !== press.rect.y || rect.width !== press.rect.width || rect.height !== press.rect.height) {
++				return;
++			}
++			const cell = this._cellAt(event, rect, screen);
++			if (cell?.x === press.x && cell.y === press.y) {
++				this._terminal.input(`\x1b[<0;${cell.x + 1};${cell.y + 1}M`, false);
++			}
++		}));
++		return listeners;
++	}
++
++	private _isPlainButton(event: MouseEvent): boolean {
++		return event.isTrusted && event.button === 0 &&
++			!event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey;
++	}
++
++	private _cellAt(event: MouseEvent, rect: DOMRect, screen: HTMLElement): { x: number; y: number } | undefined {
++		const terminal = this._terminal;
++		const buffer = terminal.buffer.active;
++		if (!this._active || this._hasPendingOutput() || terminal.options.disableStdin ||
++			terminal.textarea !== screen.ownerDocument.activeElement || buffer.type !== 'normal' ||
++			terminal.modes.mouseTrackingMode !== 'none' || terminal.modes.originMode || terminal.modes.synchronizedOutputMode) {
++			return undefined;
++		}
++		const x = event.clientX - rect.left;
++		const y = event.clientY - rect.top;
++		if (x < 0 || y < 0 || x >= rect.width || y >= rect.height) {
++			return undefined;
++		}
++		const col = Math.floor(x * terminal.cols / rect.width);
++		const row = buffer.viewportY + Math.floor(y * terminal.rows / rect.height) - buffer.baseY;
++		return row >= 0 && row < terminal.rows ? { x: col, y: row } : undefined;
++	}
++}

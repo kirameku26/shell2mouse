@@ -1,0 +1,612 @@
+diff --git a/alacritty/src/event.rs b/alacritty/src/event.rs
+--- a/alacritty/src/event.rs
++++ b/alacritty/src/event.rs
+@@ -553,6 +553,7 @@
+     BlinkCursor,
+     BlinkCursorTimeout,
+     SearchNext,
++    PromptClick(Instant),
+     #[cfg(unix)]
+     Shutdown,
+     Frame,
+@@ -1357,6 +1358,8 @@
+ 
+     /// Handle beginning of terminal text input.
+     fn on_terminal_input_start(&mut self) {
++        self.mouse.prompt_click = None;
++        self.mouse.deferred_prompt_click = None;
+         self.on_typing_start();
+         self.clear_selection();
+ 
+@@ -1763,6 +1766,30 @@
+     }
+ }
+ 
++/// A released click waiting for the end of the native multi-click interval.
++#[derive(Debug, Clone, Copy)]
++pub(crate) struct DeferredPromptClick {
++    pub point: Point,
++    pub generation: u64,
++    pub deadline: Instant,
++}
++
++impl DeferredPromptClick {
++    pub fn report<T>(&self, term: &Term<T>, before_typing: bool) -> Option<Vec<u8>> {
++        if term.prompt_click_generation() != Some(self.generation) || !term.is_focused {
++            return None;
++        }
++        let Point { line, column } = self.point;
++        let report = if before_typing {
++            let caret = term.grid().cursor.point;
++            format!("\x1b[<0;{};{};{};{}M", column + 1, line + 1, caret.column + 1, caret.line + 1)
++        } else {
++            format!("\x1b[<0;{};{}M", column + 1, line + 1)
++        };
++        Some(report.into_bytes())
++    }
++}
++
+ /// State of the mouse.
+ #[derive(Debug)]
+ pub struct Mouse {
+@@ -1772,6 +1799,8 @@
+     pub last_click_timestamp: Instant,
+     pub last_click_button: MouseButton,
+     pub click_state: ClickState,
++    pub(crate) prompt_click: Option<(Point, u64)>,
++    pub(crate) deferred_prompt_click: Option<DeferredPromptClick>,
+     pub accumulated_scroll: AccumulatedScroll,
+     pub cell_side: Side,
+     pub block_hint_launcher: bool,
+@@ -1790,6 +1819,8 @@
+             middle_button_state: ElementState::Released,
+             right_button_state: ElementState::Released,
+             click_state: ClickState::None,
++            prompt_click: None,
++            deferred_prompt_click: None,
+             cell_side: Side::Left,
+             hint_highlight_dirty: Default::default(),
+             block_hint_launcher: Default::default(),
+@@ -1802,6 +1833,24 @@
+ }
+ 
+ impl Mouse {
++    /// Capture a click in the active grid and associate it with this terminal revision.
++    pub(crate) fn prompt_click_target<T>(
++        &self,
++        terminal: &Term<T>,
++        size: &SizeInfo,
++    ) -> Option<(Point, u64)> {
++        if self.click_state != ClickState::Click
++            || !terminal.is_focused
++            || !self.inside_text_area
++            || !size.contains_point(self.x, self.y)
++        {
++            return None;
++        }
++        let generation = terminal.prompt_click_generation()?;
++        let point = self.point(size, terminal.grid().display_offset());
++        (point.line >= 0).then_some((point, generation))
++    }
++
+     /// Convert mouse pixel coordinates to viewport point.
+     ///
+     /// If the coordinates are outside of the terminal grid, like positions inside the padding, the
+@@ -1842,6 +1891,16 @@
+         match event {
+             WinitEvent::UserEvent(Event { payload, .. }) => match payload {
+                 EventType::SearchNext => self.ctx.goto_match(None),
++                EventType::PromptClick(deadline) => {
++                    if self
++                        .ctx
++                        .mouse
++                        .deferred_prompt_click
++                        .is_some_and(|click| click.deadline == deadline)
++                    {
++                        self.send_deferred_prompt_click(false);
++                    }
++                },
+                 EventType::Scroll(scroll) => self.ctx.scroll(scroll),
+                 EventType::BlinkCursor => {
+                     // Only change state when timeout isn't reached, since we could get
+@@ -1943,6 +2002,7 @@
+                         self.ctx.terminal.exit();
+                     },
+                     WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
++                        self.ctx.mouse.deferred_prompt_click = None;
+                         let old_scale_factor =
+                             mem::replace(&mut self.ctx.window().scale_factor, scale_factor);
+ 
+@@ -1956,6 +2016,7 @@
+                         display_update_pending.set_font(font.with_size(self.ctx.display.font_size));
+                     },
+                     WindowEvent::Resized(size) => {
++                        self.ctx.mouse.deferred_prompt_click = None;
+                         // Ignore resize events to zero in any dimension, to avoid issues with Winit
+                         // and the ConPTY. A 0x0 resize will also occur when the window is minimized
+                         // on Windows.
+@@ -1971,7 +2032,7 @@
+                     WindowEvent::ModifiersChanged(modifiers) => self.modifiers_input(modifiers),
+                     WindowEvent::MouseInput { state, button, .. } => {
+                         self.ctx.window().set_mouse_visible(true);
+-                        self.mouse_input(state, button);
++                        self.mouse_input(state, button, true);
+                     },
+                     WindowEvent::CursorMoved { position, .. } => {
+                         self.ctx.window().set_mouse_visible(true);
+@@ -2010,6 +2071,7 @@
+                     },
+                     WindowEvent::CursorLeft { .. } => {
+                         self.ctx.mouse.inside_text_area = false;
++                        self.ctx.mouse.prompt_click = None;
+ 
+                         if self.ctx.display().highlighted_hint.is_some() {
+                             *self.ctx.dirty = true;
+diff --git a/alacritty/src/scheduler.rs b/alacritty/src/scheduler.rs
+--- a/alacritty/src/scheduler.rs
++++ b/alacritty/src/scheduler.rs
+@@ -25,6 +25,7 @@
+ #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+ pub enum Topic {
+     SelectionScrolling,
++    PromptClick,
+     DelayedSearch,
+     BlinkCursor,
+     BlinkTimeout,
+diff --git a/alacritty/src/input/keyboard.rs b/alacritty/src/input/keyboard.rs
+--- a/alacritty/src/input/keyboard.rs
++++ b/alacritty/src/input/keyboard.rs
+@@ -20,8 +20,12 @@
+ impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
+     /// Process key input.
+     pub fn key_input(&mut self, key: KeyEvent) {
++        if key.state == ElementState::Pressed {
++            self.ctx.mouse_mut().prompt_click = None;
++        }
+         // IME input will be applied on commit and shouldn't trigger key bindings.
+         if self.ctx.display().ime.preedit().is_some() {
++            self.ctx.mouse_mut().deferred_prompt_click = None;
+             return;
+         }
+ 
+@@ -58,6 +62,7 @@
+ 
+         // Key bindings suppress the character input.
+         if self.process_key_bindings(&key) {
++            self.ctx.mouse_mut().deferred_prompt_click = None;
+             return;
+         }
+ 
+@@ -96,6 +101,15 @@
+         if !bytes.is_empty() {
+             // Don't clear selection/scroll down when writing escaped modifier keys.
+             if !is_modifier_key {
++                // Finish a completed click before sending a printable key. The shell
++                // receives the onscreen caret too, so it can validate the ordering.
++                if bytes.iter().all(|b| !b.is_ascii_control())
++                    && !mods.intersects(
++                        ModifiersState::CONTROL | ModifiersState::ALT | ModifiersState::SUPER,
++                    )
++                {
++                    self.send_deferred_prompt_click(true);
++                }
+                 self.ctx.on_terminal_input_start();
+             }
+             self.ctx.write_to_pty(bytes);
+diff --git a/alacritty/src/input/mod.rs b/alacritty/src/input/mod.rs
+--- a/alacritty/src/input/mod.rs
++++ b/alacritty/src/input/mod.rs
+@@ -45,7 +45,8 @@
+ use crate::display::window::{ImeInhibitor, Window};
+ use crate::display::{Display, SizeInfo};
+ use crate::event::{
+-    ClickState, Event, EventType, InlineSearchState, Mouse, TouchPurpose, TouchZoom,
++    ClickState, DeferredPromptClick, Event, EventType, InlineSearchState, Mouse, TouchPurpose,
++    TouchZoom,
+ };
+ use crate::message_bar::{self, Message};
+ use crate::scheduler::{Scheduler, TimerId, Topic};
+@@ -484,6 +485,7 @@
+             return;
+         }
+ 
++        self.ctx.mouse_mut().prompt_click = None;
+         self.ctx.mouse_mut().inside_text_area = inside_text_area;
+         self.ctx.mouse_mut().cell_side = cell_side;
+ 
+@@ -723,6 +725,8 @@
+     }
+ 
+     pub fn mouse_wheel_input(&mut self, delta: MouseScrollDelta, phase: TouchPhase) {
++        self.ctx.mouse_mut().prompt_click = None;
++        self.ctx.mouse_mut().deferred_prompt_click = None;
+         let multiplier = self.ctx.config().scrolling.multiplier;
+         match delta {
+             MouseScrollDelta::LineDelta(columns, lines) => {
+@@ -828,6 +832,10 @@
+     }
+ 
+     pub fn on_focus_change(&mut self, is_focused: bool) {
++        if !is_focused {
++            self.ctx.mouse_mut().prompt_click = None;
++            self.ctx.mouse_mut().deferred_prompt_click = None;
++        }
+         if self.ctx.terminal().mode().contains(TermMode::FOCUS_IN_OUT) {
+             let chr = if is_focused { "I" } else { "O" };
+ 
+@@ -894,7 +902,7 @@
+ 
+                     // Start simulated mouse input.
+                     self.mouse_moved(start_location);
+-                    self.mouse_input(ElementState::Pressed, MouseButton::Left);
++                    self.mouse_input(ElementState::Pressed, MouseButton::Left, false);
+ 
+                     // Apply motion since touch start.
+                     self.on_touch_motion(touch);
+@@ -936,8 +944,8 @@
+                 *touch_purpose = Default::default();
+ 
+                 self.mouse_moved(start_location);
+-                self.mouse_input(ElementState::Pressed, MouseButton::Left);
+-                self.mouse_input(ElementState::Released, MouseButton::Left);
++                self.mouse_input(ElementState::Pressed, MouseButton::Left, false);
++                self.mouse_input(ElementState::Released, MouseButton::Left, false);
+ 
+                 self.ctx.window().set_ime_inhibitor(ImeInhibitor::TOUCH, false);
+             },
+@@ -958,7 +966,7 @@
+             // Release simulated LMB.
+             TouchPurpose::Select(_) => {
+                 *touch_purpose = Default::default();
+-                self.mouse_input(ElementState::Released, MouseButton::Left);
++                self.mouse_input(ElementState::Released, MouseButton::Left, false);
+             },
+             // Reset touch state on scroll finish.
+             TouchPurpose::Scroll(_) => *touch_purpose = Default::default(),
+@@ -975,6 +983,9 @@
+ 
+     /// Modifier state change.
+     pub fn modifiers_input(&mut self, modifiers: Modifiers) {
++        if !modifiers.state().is_empty() {
++            self.ctx.mouse_mut().prompt_click = None;
++        }
+         *self.ctx.modifiers() = modifiers;
+ 
+         // Prompt hint highlight update.
+@@ -985,7 +996,11 @@
+         self.ctx.window().set_mouse_cursor(mouse_state);
+     }
+ 
+-    pub fn mouse_input(&mut self, state: ElementState, button: MouseButton) {
++    pub fn mouse_input(&mut self, state: ElementState, button: MouseButton, physical: bool) {
++        let pending = self.ctx.mouse_mut().prompt_click.take();
++        if state == ElementState::Pressed {
++            self.ctx.mouse_mut().deferred_prompt_click = None;
++        }
+         match button {
+             MouseButton::Left => self.ctx.mouse_mut().left_button_state = state,
+             MouseButton::Middle => self.ctx.mouse_mut().middle_button_state = state,
+@@ -1025,11 +1040,60 @@
+                 ElementState::Pressed => {
+                     // Process mouse press before bindings to update the `click_state`.
+                     self.on_mouse_press(button);
+-                    self.process_mouse_bindings(MouseEvent::Button(button));
++                    let bound = self.process_mouse_bindings(MouseEvent::Button(button));
++                    if physical && !bound && button == MouseButton::Left {
++                        self.ctx.mouse_mut().prompt_click = self.prompt_click_target();
++                    }
+                 },
+-                ElementState::Released => self.on_mouse_release(button),
++                ElementState::Released => {
++                    let click = pending.filter(|_| {
++                        physical
++                            && button == MouseButton::Left
++                            && self.ctx.selection_is_empty()
++                            && self.ctx.display().highlighted_hint.is_none()
++                    });
++                    self.on_mouse_release(button);
++                    if let Some((point, generation)) =
++                        click.filter(|&candidate| Some(candidate) == self.prompt_click_target())
++                    {
++                        self.defer_prompt_click(point, generation);
++                    }
++                },
+             }
+         }
++    }
++
++    fn defer_prompt_click(&mut self, point: Point, generation: u64) {
++        let deadline = self.ctx.mouse().last_click_timestamp + CLICK_THRESHOLD;
++        let interval = deadline.saturating_duration_since(Instant::now());
++        self.ctx.mouse_mut().deferred_prompt_click =
++            Some(DeferredPromptClick { point, generation, deadline });
++        if interval.is_zero() {
++            self.send_deferred_prompt_click(false);
++            return;
++        }
++        let window_id = self.ctx.window().id();
++        let timer = TimerId::new(Topic::PromptClick, window_id);
++        let event = Event::new(EventType::PromptClick(deadline), window_id);
++        let scheduler = self.ctx.scheduler_mut();
++        scheduler.unschedule(timer);
++        scheduler.schedule(event, interval, false, timer);
++    }
++
++    pub(crate) fn send_deferred_prompt_click(&mut self, before_typing: bool) {
++        let Some(click) = self.ctx.mouse_mut().deferred_prompt_click.take() else { return };
++        if !self.ctx.search_active() && self.ctx.selection_is_empty() {
++            if let Some(report) = click.report(self.ctx.terminal(), before_typing) {
++                self.ctx.write_to_pty(report);
++            }
++        }
++    }
++
++    fn prompt_click_target(&mut self) -> Option<(Point, u64)> {
++        if self.ctx.search_active() || !self.ctx.modifiers().state().is_empty() {
++            return None;
++        }
++        self.ctx.mouse().prompt_click_target(self.ctx.terminal(), &self.ctx.size_info())
+     }
+ 
+     /// Attempt to find a binding and execute its action.
+@@ -1278,6 +1342,76 @@
+         fn semantic_word(&self, _point: Point) -> String {
+             unimplemented!();
+         }
++    }
++
++    #[test]
++    fn prompt_click_uses_active_screen_coordinates_and_current_revision() {
++        use alacritty_terminal::index::Line;
++        use alacritty_terminal::term::Config;
++        use alacritty_terminal::vte::ansi::{Processor as AnsiProcessor, StdSyncHandler};
++
++        let size = SizeInfo::new(84., 64., 10., 10., 2., 2., false);
++        let mut term = Term::new(Config::default(), &size, MockEventProxy);
++        term.is_focused = true;
++        let mut parser = AnsiProcessor::<StdSyncHandler>::new();
++        parser.advance(&mut term, b"\n\n\n\n\n\n\n\n\x1b[?16270h");
++
++        let mut mouse = Mouse {
++            click_state: ClickState::Click,
++            inside_text_area: true,
++            x: 25,
++            y: 16,
++            ..Mouse::default()
++        };
++        let (point, _) = mouse.prompt_click_target(&term, &size).unwrap();
++        assert_eq!(point, Point::new(Line(1), Column(2)));
++        term.scroll_display(Scroll::Delta(1));
++        let (point, generation) = mouse.prompt_click_target(&term, &size).unwrap();
++        assert_eq!(point, Point::new(Line(0), Column(2)));
++
++        mouse.y = 6;
++        assert_eq!(mouse.prompt_click_target(&term, &size), None);
++        mouse.y = 16;
++        mouse.x = 1;
++        assert_eq!(mouse.prompt_click_target(&term, &size), None);
++        mouse.x = 25;
++        mouse.click_state = ClickState::DoubleClick;
++        assert_eq!(mouse.prompt_click_target(&term, &size), None);
++        mouse.click_state = ClickState::TripleClick;
++        assert_eq!(mouse.prompt_click_target(&term, &size), None);
++        mouse.click_state = ClickState::Click;
++        term.is_focused = false;
++        assert_eq!(mouse.prompt_click_target(&term, &size), None);
++        term.is_focused = true;
++
++        let resized = SizeInfo::new(94., 64., 10., 10., 2., 2., false);
++        term.resize(resized);
++        let (_, resized_generation) = mouse.prompt_click_target(&term, &resized).unwrap();
++        assert_ne!(resized_generation, generation);
++        parser.advance(&mut term, b"\x1b[?16270l");
++        assert_eq!(mouse.prompt_click_target(&term, &resized), None);
++    }
++
++    #[test]
++    fn prompt_click_reports_preceding_text_only_for_current_geometry() {
++        use alacritty_terminal::index::Line;
++        use alacritty_terminal::vte::ansi::{Processor as AnsiProcessor, StdSyncHandler};
++
++        let config = UiConfig::default();
++        let size = SizeInfo::new(120., 80., 10., 10., 0., 0., false);
++        let mut term = Term::new(config.term_options(), &size, MockEventProxy);
++        term.is_focused = true;
++        let mut parser = AnsiProcessor::<StdSyncHandler>::new();
++        parser.advance(&mut term, b"\x1b[?16270h\x1b[2;10H");
++        let click = DeferredPromptClick {
++            point: Point::new(Line(1), Column(5)),
++            generation: term.prompt_click_generation().unwrap(),
++            deadline: Instant::now(),
++        };
++        assert_eq!(click.report(&term, false).unwrap(), b"\x1b[<0;6;2M");
++        assert_eq!(click.report(&term, true).unwrap(), b"\x1b[<0;6;2;10;2M");
++        parser.advance(&mut term, b"\x1b[?16270l\x1b[?16270h");
++        assert_eq!(click.report(&term, true), None);
+     }
+ 
+     macro_rules! test_clickstate {
+@@ -1338,7 +1472,13 @@
+                     ..
+                 } = event
+                 {
+-                    processor.mouse_input(state, button);
++                    if state == ElementState::Pressed {
++                        processor.ctx.mouse.deferred_prompt_click = Some(DeferredPromptClick {
++                            point: Point::default(), generation: 1, deadline: Instant::now(),
++                        });
++                    }
++                    processor.mouse_input(state, button, true);
++                    assert!(processor.ctx.mouse.deferred_prompt_click.is_none());
+                 };
+ 
+                 assert_eq!(processor.ctx.mouse.click_state, $end_state);
+diff --git a/alacritty_terminal/src/event_loop.rs b/alacritty_terminal/src/event_loop.rs
+--- a/alacritty_terminal/src/event_loop.rs
++++ b/alacritty_terminal/src/event_loop.rs
+@@ -151,6 +151,7 @@
+             }
+ 
+             // Parse the incoming bytes.
++            terminal.invalidate_prompt_click();
+             state.parser.advance(&mut **terminal, &buf[..unprocessed]);
+ 
+             processed += unprocessed;
+diff --git a/alacritty_terminal/src/term/mod.rs b/alacritty_terminal/src/term/mod.rs
+--- a/alacritty_terminal/src/term/mod.rs
++++ b/alacritty_terminal/src/term/mod.rs
+@@ -49,6 +49,9 @@
+ 
+ /// Default tab interval, corresponding to terminfo `it` value.
+ const INITIAL_TABSTOPS: usize = 8;
++
++/// Private edit-session signal for shell prompt clicks.
++const SHELL_PROMPT_CLICK_MODE: u16 = 16270;
+ 
+ bitflags! {
+     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+@@ -77,6 +80,7 @@
+         const REPORT_ALTERNATE_KEYS   = 1 << 20;
+         const REPORT_ALL_KEYS_AS_ESC  = 1 << 21;
+         const REPORT_ASSOCIATED_TEXT  = 1 << 22;
++        const SHELL_PROMPT_CLICK      = 1 << 23;
+         const MOUSE_MODE              = Self::MOUSE_REPORT_CLICK.bits() | Self::MOUSE_MOTION.bits() | Self::MOUSE_DRAG.bits();
+         const KITTY_KEYBOARD_PROTOCOL = Self::DISAMBIGUATE_ESC_CODES.bits()
+                                       | Self::REPORT_EVENT_TYPES.bits()
+@@ -294,6 +298,7 @@
+ 
+     /// Mode flags.
+     mode: TermMode,
++    prompt_click_generation: u64,
+ 
+     /// Scroll region.
+     ///
+@@ -403,6 +408,7 @@
+ 
+         // Damage everything if display offset changed.
+         if old_display_offset != self.grid().display_offset() {
++            self.invalidate_prompt_click();
+             self.mark_fully_damaged();
+         }
+     }
+@@ -441,6 +447,7 @@
+             selection: Default::default(),
+             title: Default::default(),
+             mode: Default::default(),
++            prompt_click_generation: 0,
+         }
+     }
+ 
+@@ -664,6 +671,7 @@
+             return;
+         }
+ 
++        self.invalidate_prompt_click();
+         debug!("New num_cols is {num_cols} and num_lines is {num_lines}");
+ 
+         // Move vi mode cursor with the content.
+@@ -710,8 +718,25 @@
+         &self.mode
+     }
+ 
++    /// Return the current layout revision when the shell can receive prompt clicks.
++    pub fn prompt_click_generation(&self) -> Option<u64> {
++        let blocked = TermMode::MOUSE_MODE
++            | TermMode::SGR_MOUSE
++            | TermMode::ALT_SCREEN
++            | TermMode::VI
++            | TermMode::ORIGIN;
++        (self.mode.contains(TermMode::SHELL_PROMPT_CLICK) && !self.mode.intersects(blocked))
++            .then_some(self.prompt_click_generation)
++    }
++
++    /// Invalidate a press if the terminal state may have changed before release.
++    pub(crate) fn invalidate_prompt_click(&mut self) {
++        self.prompt_click_generation = self.prompt_click_generation.wrapping_add(1);
++    }
++
+     /// Swap primary and alternate screen buffer.
+     pub fn swap_alt(&mut self) {
++        self.invalidate_prompt_click();
+         if !self.mode.contains(TermMode::ALT_SCREEN) {
+             // Set alt screen cursor to the current primary screen cursor.
+             self.inactive_grid.cursor = self.grid.cursor.clone();
+@@ -1833,6 +1858,7 @@
+     /// Reset all important fields in the term struct.
+     #[inline]
+     fn reset_state(&mut self) {
++        self.invalidate_prompt_click();
+         if self.mode.contains(TermMode::ALT_SCREEN) {
+             mem::swap(&mut self.grid, &mut self.inactive_grid);
+         }
+@@ -1934,6 +1960,11 @@
+     fn set_private_mode(&mut self, mode: PrivateMode) {
+         let mode = match mode {
+             PrivateMode::Named(mode) => mode,
++            PrivateMode::Unknown(SHELL_PROMPT_CLICK_MODE) => {
++                self.mode.insert(TermMode::SHELL_PROMPT_CLICK);
++                self.invalidate_prompt_click();
++                return;
++            },
+             PrivateMode::Unknown(mode) => {
+                 debug!("Ignoring unknown mode {mode} in set_private_mode");
+                 return;
+@@ -1997,6 +2028,11 @@
+     fn unset_private_mode(&mut self, mode: PrivateMode) {
+         let mode = match mode {
+             PrivateMode::Named(mode) => mode,
++            PrivateMode::Unknown(SHELL_PROMPT_CLICK_MODE) => {
++                self.mode.remove(TermMode::SHELL_PROMPT_CLICK);
++                self.invalidate_prompt_click();
++                return;
++            },
+             PrivateMode::Unknown(mode) => {
+                 debug!("Ignoring unknown mode {mode} in unset_private_mode");
+                 return;
+@@ -2519,6 +2555,35 @@
+     use crate::vte::ansi::{self, CharsetIndex, Handler, StandardCharset};
+ 
+     #[test]
++    fn prompt_click_edit_mode_does_not_change_mouse_tracking() {
++        let size = TermSize::new(5, 10);
++        let mut term = Term::new(Config::default(), &size, VoidListener);
++        let mut parser = ansi::Processor::<ansi::StdSyncHandler>::new();
++
++        assert_eq!(term.prompt_click_generation(), None);
++        parser.advance(&mut term, b"\x1b[?16270h");
++        let first_edit = term.prompt_click_generation().unwrap();
++        assert!(!term.mode().intersects(TermMode::MOUSE_MODE | TermMode::SGR_MOUSE));
++
++        parser.advance(&mut term, b"\x1b[?1002h\x1b[?1006h");
++        assert_eq!(term.prompt_click_generation(), None);
++        parser.advance(&mut term, b"\x1b[?16270l");
++        assert!(term.mode().contains(TermMode::MOUSE_DRAG | TermMode::SGR_MOUSE));
++        parser.advance(&mut term, b"\x1b[?1002l\x1b[?1006l\x1b[?16270h");
++        assert_ne!(term.prompt_click_generation(), Some(first_edit));
++
++        let edit = term.prompt_click_generation().unwrap();
++        parser.advance(&mut term, b"\x1b[?1049h");
++        assert_eq!(term.prompt_click_generation(), None);
++        parser.advance(&mut term, b"\x1b[?1049l");
++        assert_ne!(term.prompt_click_generation(), Some(edit));
++        assert!(term.prompt_click_generation().is_some());
++
++        parser.advance(&mut term, b"\x1bc");
++        assert_eq!(term.prompt_click_generation(), None);
++    }
++
++    #[test]
+     fn scroll_display_page_up() {
+         let size = TermSize::new(5, 10);
+         let mut term = Term::new(Config::default(), &size, VoidListener);
+diff --git a/alacritty_terminal/src/tty/unix.rs b/alacritty_terminal/src/tty/unix.rs
+--- a/alacritty_terminal/src/tty/unix.rs
++++ b/alacritty_terminal/src/tty/unix.rs
+@@ -228,6 +228,7 @@
+     // Setup shell environment.
+     let window_id = window_id.to_string();
+     builder.env("ALACRITTY_WINDOW_ID", &window_id);
++    builder.env("ALACRITTY_ZSH_MOUSE", "1");
+     builder.env("USER", user.user);
+     builder.env("HOME", user.home);
+     // Set Window ID for clients relying on X11 hacks.

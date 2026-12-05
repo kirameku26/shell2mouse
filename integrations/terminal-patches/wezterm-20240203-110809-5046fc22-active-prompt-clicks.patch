@@ -1,0 +1,344 @@
+--- a/mux/src/domain.rs
++++ b/mux/src/domain.rs
+@@ -468,6 +468,7 @@
+             cmd.env("WEZTERM_UNIX_SOCKET", sock);
+         }
+         cmd.env("WEZTERM_PANE", pane_id.to_string());
++        cmd.env("WEZTERM_ZSH_MOUSE", "1");
+         self.fixup_command(&mut cmd).await?;
+         Ok(cmd)
+     }
+--- a/mux/src/localpane.rs
++++ b/mux/src/localpane.rs
+@@ -977,6 +977,32 @@
+ }
+ 
+ impl LocalPane {
++    pub fn zsh_mouse_edit_state(&self) -> Option<(SequenceNo, RenderableDimensions)> {
++        if self.tmux_domain.lock().is_some() {
++            return None;
++        }
++        let mut term = self.terminal.lock();
++        if term.is_mouse_grabbed()
++            || term.is_alt_screen_active()
++            || term.user_vars().get("zsh_mouse_active").map(String::as_str) != Some("1")
++        {
++            return None;
++        }
++        Some((term.current_seqno(), terminal_get_dimensions(&mut term)))
++    }
++
++    pub fn write_zsh_mouse_click(&self, seqno: SequenceNo, report: &[u8]) -> IoResult<()> {
++        let term = self.terminal.lock();
++        // Reject terminal output that invalidates the edit snapshot between
++        // checking the release and sending the click.
++        if term.current_seqno() != seqno {
++            return Ok(());
++        }
++        let mut writer = self.writer.lock();
++        writer.write_all(report)?;
++        writer.flush()
++    }
++
+     pub fn new(
+         pane_id: PaneId,
+         mut terminal: Terminal,
+--- a/wezterm-gui/src/termwindow/mod.rs
++++ b/wezterm-gui/src/termwindow/mod.rs
+@@ -406,6 +406,7 @@
+ 
+     /// Keeps track of double and triple clicks
+     last_mouse_click: Option<LastMouseClick>,
++    prompt_click: Option<mouseevent::PromptClick>,
+ 
+     /// The URL over which we are currently hovering
+     current_highlight: Option<Arc<Hyperlink>>,
+@@ -519,6 +520,7 @@
+ 
+         if self.focused.is_none() {
+             self.last_mouse_click = None;
++            self.prompt_click = None;
+             self.current_mouse_buttons.clear();
+             self.current_mouse_capture = None;
+             self.is_click_to_focus_window = false;
+@@ -711,6 +713,7 @@
+             current_mouse_buttons: vec![],
+             current_mouse_capture: None,
+             last_mouse_click: None,
++            prompt_click: None,
+             current_highlight: None,
+             quad_generation: 0,
+             shape_generation: 0,
+--- a/wezterm-gui/src/termwindow/keyevent.rs
++++ b/wezterm-gui/src/termwindow/keyevent.rs
+@@ -428,6 +428,7 @@
+     }
+ 
+     pub fn raw_key_event_impl(&mut self, key: RawKeyEvent, context: &dyn WindowOps) {
++        self.prompt_click = None;
+         // The leader key is a kind of modal modifier key.
+         // It is allowed to be active for up to the leader timeout duration,
+         // after which it auto-deactivates.
+@@ -597,6 +598,7 @@
+     }
+ 
+     pub fn key_event_impl(&mut self, window_key: KeyEvent, context: &dyn WindowOps) {
++        self.prompt_click = None;
+         let pane = match self.get_active_pane_or_overlay() {
+             Some(pane) => pane,
+             None => return,
+--- a/wezterm-gui/src/termwindow/mouseevent.rs
++++ b/wezterm-gui/src/termwindow/mouseevent.rs
+@@ -6,9 +6,11 @@
+     MouseButtons as WMB, MouseCursor, MouseEvent, MouseEventKind as WMEK, MousePress,
+     WindowDecorations, WindowOps, WindowState,
+ };
+-use config::keyassignment::{KeyAssignment, MouseEventTrigger, SpawnTabDomain};
++use config::keyassignment::{KeyAssignment, MouseEventTrigger, SelectionMode, SpawnTabDomain};
+ use config::MouseEventAltScreen;
+-use mux::pane::{Pane, WithPaneLines};
++use mux::localpane::LocalPane;
++use mux::pane::{Pane, PaneId, WithPaneLines};
++use mux::renderable::RenderableDimensions;
+ use mux::tab::SplitDirection;
+ use mux::Mux;
+ use mux_lua::MuxPane;
+@@ -18,12 +20,74 @@
+ use std::sync::Arc;
+ use std::time::Duration;
+ use termwiz::hyperlink::Hyperlink;
+-use termwiz::surface::Line;
++use termwiz::surface::{Line, SequenceNo};
+ use wezterm_dynamic::ToDynamic;
+ use wezterm_term::input::{MouseButton, MouseEventKind as TMEK};
+ use wezterm_term::{ClickPosition, LastMouseClick, StableRowIndex};
+ 
++#[derive(Debug, PartialEq, Eq)]
++pub(super) struct PromptClick {
++    pane_id: PaneId,
++    seqno: SequenceNo,
++    dimensions: RenderableDimensions,
++    column: usize,
++    row: usize,
++}
++
++impl PromptClick {
++    fn active_cell(
++        position: ClickPosition,
++        stable_row: StableRowIndex,
++        dims: &RenderableDimensions,
++        cell_width: isize,
++    ) -> Option<(usize, usize)> {
++        if position.x_pixel_offset < 0
++            || position.y_pixel_offset < 0
++            || !(0..dims.viewport_rows as i64).contains(&position.row)
++        {
++            return None;
++        }
++        // Selection rounds to a cell boundary. Prompt clicks address the
++        // cell under the pointer, which requires rounding down.
++        let rounded_up = usize::from(position.x_pixel_offset * 2 >= cell_width);
++        let column = position.column.checked_sub(rounded_up)?;
++        let row: usize = stable_row.checked_sub(dims.physical_top)?.try_into().ok()?;
++        (column < dims.cols && row < dims.viewport_rows).then_some((column, row))
++    }
++
++    fn report(&self) -> String {
++        format!("\x1b[<0;{};{}M", self.column + 1, self.row + 1)
++    }
++}
++
+ impl super::TermWindow {
++    fn prompt_click_at(
++        &self,
++        pane: &Arc<dyn Pane>,
++        dims: RenderableDimensions,
++        stable_row: StableRowIndex,
++        position: ClickPosition,
++    ) -> Option<PromptClick> {
++        let pane = pane.downcast_ref::<LocalPane>()?;
++        let (seqno, current_dims) = pane.zsh_mouse_edit_state()?;
++        if dims != current_dims {
++            return None;
++        }
++        let (column, row) = PromptClick::active_cell(
++            position,
++            stable_row,
++            &dims,
++            self.render_metrics.cell_size.width,
++        )?;
++        Some(PromptClick {
++            pane_id: pane.pane_id(),
++            seqno,
++            dimensions: dims,
++            column,
++            row,
++        })
++    }
++
+     fn resolve_ui_item(&self, event: &MouseEvent) -> Option<UIItem> {
+         let x = event.coords.x;
+         let y = event.coords.y;
+@@ -117,6 +181,11 @@
+             x_pixel_offset = x_pixel_offset.max(0) % self.render_metrics.cell_size.width;
+         }
+ 
++        match event.kind {
++            WMEK::Release(MousePress::Left) => {}
++            WMEK::Move if (x, y) == self.last_mouse_coords && event.modifiers.is_empty() => {}
++            _ => self.prompt_click = None,
++        }
+         self.last_mouse_coords = (x, y);
+ 
+         let mut capture_mouse = false;
+@@ -217,6 +286,7 @@
+         };
+ 
+         if let Some(item) = ui_item.clone() {
++            self.prompt_click = None;
+             if capture_mouse {
+                 self.current_mouse_capture = Some(MouseCapture::UI);
+             }
+@@ -245,6 +315,7 @@
+     }
+ 
+     pub fn mouse_leave_impl(&mut self, context: &dyn WindowOps) {
++        self.prompt_click = None;
+         self.current_mouse_event = None;
+         self.update_title();
+         context.set_cursor(Some(MouseCursor::Arrow));
+@@ -981,8 +1052,61 @@
+                     },
+                 };
+ 
++                let left = match event_trigger_type {
++                    MouseEventTrigger::Down {
++                        streak: 1,
++                        button: MouseButton::Left,
++                    } => Some(true),
++                    MouseEventTrigger::Up {
++                        streak: 1,
++                        button: MouseButton::Left,
++                    } => Some(false),
++                    _ => None,
++                };
+                 if let Some(action) = self.input_map.lookup_mouse(event_trigger_type, mouse_mods) {
++                    let mut report = None;
++                    if event.modifiers.is_empty()
++                        && !outside_window
++                        && !is_click_to_focus_pane
++                        && self.current_highlight.is_none()
++                    {
++                        let cell = ClickPosition {
++                            column,
++                            row,
++                            ..position
++                        };
++                        match (left, &action) {
++                            (
++                                Some(true),
++                                KeyAssignment::SelectTextAtMouseCursor(SelectionMode::Cell),
++                            ) => {
++                                self.prompt_click =
++                                    self.prompt_click_at(&pane, dims, stable_row, cell);
++                            }
++                            (
++                                Some(false),
++                                KeyAssignment::CompleteSelectionOrOpenLinkAtMouseCursor(_),
++                            ) => {
++                                let pressed = self.prompt_click.take();
++                                if pressed.is_some()
++                                    && self.selection(pane.pane_id()).range.is_none()
++                                {
++                                    let released =
++                                        self.prompt_click_at(&pane, dims, stable_row, cell);
++                                    if pressed == released {
++                                        report = released;
++                                    }
++                                }
++                            }
++                            _ => {}
++                        }
++                    }
+                     self.perform_key_assignment(&pane, &action).ok();
++                    if let (Some(click), Some(local)) = (report, pane.downcast_ref::<LocalPane>()) {
++                        local
++                            .write_zsh_mouse_click(click.seqno, click.report().as_bytes())
++                            .ok();
++                    }
+                     return;
+                 }
+             }
+@@ -1051,3 +1175,72 @@
+         MousePress::Middle => TMB::Middle,
+     }
+ }
++
++#[cfg(test)]
++mod prompt_click_tests {
++    use super::*;
++
++    #[test]
++    fn active_prompt_cells_are_independent_of_the_viewport() {
++        let dims = RenderableDimensions {
++            cols: 12,
++            viewport_rows: 5,
++            physical_top: 102,
++            ..RenderableDimensions::default()
++        };
++        let click = ClickPosition {
++            column: 5,
++            row: 4,
++            x_pixel_offset: 7,
++            y_pixel_offset: 0,
++        };
++        assert_eq!(PromptClick::active_cell(click, 101, &dims, 10), None);
++        assert_eq!(
++            PromptClick::active_cell(click, 102, &dims, 10),
++            Some((4, 0))
++        );
++        assert_eq!(
++            PromptClick::active_cell(click, 104, &dims, 10),
++            Some((4, 2))
++        );
++        assert_eq!(PromptClick::active_cell(click, 107, &dims, 10), None);
++
++        let outside_bottom = ClickPosition { row: 5, ..click };
++        assert_eq!(
++            PromptClick::active_cell(outside_bottom, 104, &dims, 10),
++            None
++        );
++        let outside_left = ClickPosition {
++            x_pixel_offset: -1,
++            ..click
++        };
++        assert_eq!(PromptClick::active_cell(outside_left, 104, &dims, 10), None);
++        let outside_top = ClickPosition {
++            y_pixel_offset: -1,
++            ..click
++        };
++        assert_eq!(PromptClick::active_cell(outside_top, 104, &dims, 10), None);
++        let left_half = ClickPosition {
++            column: 4,
++            x_pixel_offset: 2,
++            ..click
++        };
++        assert_eq!(
++            PromptClick::active_cell(left_half, 104, &dims, 10),
++            Some((4, 2))
++        );
++    }
++
++    #[test]
++    fn prompt_click_writes_one_based_cells() {
++        let click = PromptClick {
++            pane_id: 0,
++            seqno: 1,
++            dimensions: RenderableDimensions::default(),
++            column: 4,
++            row: 2,
++        };
++        assert_eq!(click.report(), "\x1b[<0;5;3M");
++        assert_ne!(click, PromptClick { seqno: 2, ..click });
++    }
++}
